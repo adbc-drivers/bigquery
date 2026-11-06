@@ -761,6 +761,11 @@ func TestGetOptionWriteOnlyAuthOptions(t *testing.T) {
 			legacy:    "adbc.bigquery.sql.auth.refresh_token",
 			value:     "test-refresh-token-value",
 		},
+		{
+			canonical: OptionAuthAccessToken,
+			legacy:    "adbc.bigquery.sql.auth.access_token",
+			value:     "test-access-token-value",
+		},
 	}
 
 	for _, target := range []struct {
@@ -827,9 +832,11 @@ func TestStatementGetOptionDelegatesWriteOnlyAuthOptions(t *testing.T) {
 		OptionAuthCredentials,
 		OptionAuthClientSecret,
 		OptionAuthRefreshToken,
+		OptionAuthAccessToken,
 		"adbc.bigquery.sql.auth_credentials",
 		"adbc.bigquery.sql.auth.client_secret",
 		"adbc.bigquery.sql.auth.refresh_token",
+		"adbc.bigquery.sql.auth.access_token",
 	} {
 		_, err := st.GetOption(ctx, key)
 		requireStatus(t, err, adbc.StatusNotFound)
