@@ -22,6 +22,7 @@ using System.Net.Http;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Threading.Tasks;
 using Apache.Arrow.Adbc;
 using Apache.Arrow.Adbc.Telemetry.Traces.Listeners;
 using Apache.Arrow.Adbc.Tracing;
@@ -1283,6 +1284,77 @@ namespace AdbcDrivers.BigQuery.Tests
 
         #endregion
 
+        #region Billing Project Quota Propagation Tests
+
+        [Fact]
+        public void SetCredential_AppliesBillingProjectToCredential_AndBuildsAllClients()
+        {
+            var properties = CreateBaseProperties();
+            properties[BigQueryParameters.JsonCredential] = CreateTestServiceAccountJson(quotaProjectId: "base-cred-project");
+            properties[BigQueryParameters.BillingProjectId] = "tenant-billing-project";
+
+            using var connection = new BigQueryConnection(properties);
+            connection.Open();
+
+            Assert.NotNull(connection.Credential);
+            Assert.Equal("tenant-billing-project", ((ServiceAccountCredential)connection.Credential!.UnderlyingCredential).QuotaProject);
+            Assert.Equal("tenant-billing-project", connection.Client!.ProjectId);
+
+            // Both Storage Read and Storage Write clients must build cleanly with the credential
+            // carrying BillingProjectId without GAX rejecting duplicate QuotaProject settings.
+            var readClientMgr = new TokenProtectedReadClientManger(
+                connection.Credential,
+                quotaProject: connection.BillingProjectId);
+            Assert.NotNull(readClientMgr.ReadClient);
+
+            using var statement = (BigQueryStatement)connection.CreateStatement();
+            Assert.NotNull(statement.CreateBigQueryWriteClient());
+        }
+
+        [Fact]
+        public async Task SetCredential_AccessTokenCredential_EmitsBillingProjectHeaderForGrpcAndRest()
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "shared-data-project",
+                [BigQueryParameters.BillingProjectId] = "tenant-billing-project",
+            };
+
+            using var connection = new BigQueryConnection(properties);
+            connection.Open();
+
+            Assert.NotNull(connection.Credential);
+            ITokenAccessWithHeaders tokenAccess = Assert.IsAssignableFrom<ITokenAccessWithHeaders>(connection.Credential!.UnderlyingCredential);
+            AccessTokenWithHeaders tokenWithHeaders = await tokenAccess.GetAccessTokenWithHeadersForRequestAsync();
+
+            Assert.True(tokenWithHeaders.Headers.TryGetValue("x-goog-user-project", out IReadOnlyList<string>? values));
+            Assert.Equal("tenant-billing-project", Assert.Single(values));
+
+            var readClientMgr = new TokenProtectedReadClientManger(
+                connection.Credential,
+                quotaProject: connection.BillingProjectId);
+            Assert.NotNull(readClientMgr.ReadClient);
+
+            using var statement = (BigQueryStatement)connection.CreateStatement();
+            Assert.NotNull(statement.CreateBigQueryWriteClient());
+        }
+
+        [Fact]
+        public void SetCredential_PreservesEmbeddedQuotaProject_WhenBillingProjectIdNotConfigured()
+        {
+            var properties = CreateBaseProperties();
+            properties[BigQueryParameters.JsonCredential] = CreateTestServiceAccountJson(quotaProjectId: "base-cred-project");
+
+            using var connection = new BigQueryConnection(properties);
+            connection.SetCredential();
+
+            Assert.NotNull(connection.Credential);
+            Assert.Equal("base-cred-project", ((ServiceAccountCredential)connection.Credential!.UnderlyingCredential).QuotaProject);
+        }
+
+        #endregion
+
         #region Helper Methods
 
         private static readonly Lazy<string> s_testRsaPrivateKeyPem = new Lazy<string>(GenerateEphemeralPkcs8Pem);
@@ -1290,7 +1362,8 @@ namespace AdbcDrivers.BigQuery.Tests
         private static string CreateTestServiceAccountJson(
             string? universeDomain = null,
             string? tokenUri = null,
-            bool includeTokenUri = true)
+            bool includeTokenUri = true,
+            string? quotaProjectId = null)
         {
             string effectiveUniverse = universeDomain ?? BigQueryConstants.DefaultUniverseDomain;
             var payload = new Dictionary<string, string>
@@ -1311,6 +1384,11 @@ namespace AdbcDrivers.BigQuery.Tests
             if (universeDomain != null)
             {
                 payload["universe_domain"] = universeDomain;
+            }
+
+            if (quotaProjectId != null)
+            {
+                payload["quota_project_id"] = quotaProjectId;
             }
 
             return JsonSerializer.Serialize(payload);

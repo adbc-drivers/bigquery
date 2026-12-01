@@ -40,13 +40,21 @@ namespace AdbcDrivers.BigQuery
         readonly ProxyConfiguration? proxyConfiguration;
         readonly string? universeDomain;
         readonly string? userAgent;
+        readonly string? quotaProject;
 
-        public TokenProtectedReadClientManger(GoogleCredential credential, string? testEndpoint = null, ProxyConfiguration? proxyConfiguration = null, string? universeDomain = null, string? userAgent = null)
+        public TokenProtectedReadClientManger(
+            GoogleCredential credential,
+            string? testEndpoint = null,
+            ProxyConfiguration? proxyConfiguration = null,
+            string? universeDomain = null,
+            string? userAgent = null,
+            string? quotaProject = null)
         {
             this.endpoint = testEndpoint;
             this.proxyConfiguration = proxyConfiguration;
             this.universeDomain = universeDomain;
             this.userAgent = userAgent;
+            this.quotaProject = string.IsNullOrEmpty(quotaProject) ? null : quotaProject;
             UpdateCredential(credential);
 
             if (bigQueryReadClient == null)
@@ -89,7 +97,9 @@ namespace AdbcDrivers.BigQuery
             }
             else
             {
-                readClientBuilder.Credential = credential;
+                readClientBuilder.Credential = quotaProject != null
+                    ? credential.CreateWithQuotaProject(quotaProject)
+                    : credential;
 
                 if (universeDomain != null)
                 {
