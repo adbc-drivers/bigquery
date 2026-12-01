@@ -32,6 +32,7 @@ import (
 	"cloud.google.com/go/bigquery"
 	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/apache/arrow-adbc/go/adbc"
+	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 )
 
@@ -235,10 +236,12 @@ type driverImpl struct {
 func NewDriver(alloc memory.Allocator) driverbase.Driver {
 	info := driverbase.DefaultDriverInfo("BigQuery")
 	info.MustRegister(map[adbc.InfoCode]any{
-		adbc.InfoDriverName:      "ADBC Driver Foundry Driver for BigQuery",
-		adbc.InfoVendorSql:       true,
-		adbc.InfoVendorSubstrait: false,
-		adbc.InfoVendorVersion:   infoVendorVersion,
+		adbc.InfoCode(flightsql.SqlInfoSchemaTerm):  "Dataset",
+		adbc.InfoCode(flightsql.SqlInfoCatalogTerm): "Project",
+		adbc.InfoDriverName:                         "ADBC Driver Foundry Driver for BigQuery",
+		adbc.InfoVendorSql:                          true,
+		adbc.InfoVendorSubstrait:                    false,
+		adbc.InfoVendorVersion:                      infoVendorVersion,
 	})
 	return driverbase.NewDriver(&driverImpl{
 		DriverImplBase: driverbase.NewDriverImplBase(info, alloc),
