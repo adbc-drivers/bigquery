@@ -580,6 +580,62 @@ namespace AdbcDrivers.BigQuery.Tests
 
         #endregion
 
+        #region Service Account Impersonation Validation Tests
+
+        [Theory]
+        [InlineData(BigQueryConstants.ServiceAccountAuthenticationType, "low-priv@test-project.iam.gserviceaccount.com")]
+        [InlineData(BigQueryConstants.UserAuthenticationType, "low-priv@test-project.iam.gserviceaccount.com")]
+        [InlineData(BigQueryConstants.MockAuthenticationType, "low-priv@test-project.iam.gserviceaccount.com")]
+        [InlineData(BigQueryConstants.ServiceAccountAuthenticationType, "   ")]
+        [InlineData(BigQueryConstants.UserAuthenticationType, "   ")]
+        public void SetCredential_RejectsServiceAccountImpersonation_ForNonEntraAuthTypes(
+            string authType,
+            string impersonationEmail)
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = authType,
+                [BigQueryParameters.ProjectId] = "test-project",
+                [BigQueryParameters.ServiceAccountImpersonationEmail] = impersonationEmail,
+            };
+
+            if (authType == BigQueryConstants.UserAuthenticationType)
+            {
+                properties[BigQueryParameters.ClientId] = "test-client-id";
+                properties[BigQueryParameters.ClientSecret] = "test-client-secret";
+                properties[BigQueryParameters.RefreshToken] = "test-refresh-token";
+            }
+            else if (authType == BigQueryConstants.ServiceAccountAuthenticationType)
+            {
+                properties[BigQueryParameters.JsonCredential] = "{}";
+            }
+
+            using var connection = new BigQueryConnection(properties);
+
+            ArgumentException ex = Assert.Throws<ArgumentException>(() => connection.SetCredential());
+            Assert.Contains(BigQueryParameters.ServiceAccountImpersonationEmail, ex.Message);
+            Assert.Contains(BigQueryConstants.EntraIdAuthenticationType, ex.Message);
+            Assert.Null(connection.Credential);
+        }
+
+        [Fact]
+        public void SetCredential_AllowsEmptyImpersonationEmail_ForNonEntraAuthTypes()
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "test-project",
+                [BigQueryParameters.ServiceAccountImpersonationEmail] = string.Empty,
+            };
+
+            using var connection = new BigQueryConnection(properties);
+            connection.SetCredential();
+
+            Assert.NotNull(connection.Credential);
+        }
+
+        #endregion
+
         #region Helper Methods
 
         private Dictionary<string, string> CreateBaseProperties()
