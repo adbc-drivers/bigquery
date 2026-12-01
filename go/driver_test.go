@@ -45,6 +45,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/decimal256"
+	"github.com/apache/arrow-go/v18/arrow/flight/flightsql"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
@@ -348,6 +349,10 @@ func (q *BigQueryQuirks) GetMetadata(code adbc.InfoCode) any {
 		return "(unknown or development build)"
 	case adbc.InfoDriverADBCVersion:
 		return adbc.AdbcVersion1_1_0
+	case adbc.InfoCode(flightsql.SqlInfoCatalogTerm):
+		return "Project"
+	case adbc.InfoCode(flightsql.SqlInfoSchemaTerm):
+		return "Dataset"
 	case adbc.InfoVendorName:
 		return "BigQuery"
 	}

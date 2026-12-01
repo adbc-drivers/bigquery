@@ -52,6 +52,10 @@ class BigQueryQuirks(model.DriverQuirks):
         current_catalog=model.FromEnv("GOOGLE_CLOUD_PROJECT"),
         current_schema=model.FromEnv("BIGQUERY_DATASET_ID"),
         secondary_schema=model.FromEnv("BIGQUERY_SECONDARY_DATASET_ID"),
+        supported_info_fields={
+            "sql_schema_term": "Dataset",
+            "sql_catalog_term": "Project",
+        },
         supported_xdbc_fields=[
             "xdbc_data_type",
             "xdbc_type_name",
