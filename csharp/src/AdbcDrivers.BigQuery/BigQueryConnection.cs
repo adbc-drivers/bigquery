@@ -73,6 +73,9 @@ namespace AdbcDrivers.BigQuery
             RegexOptions.CultureInvariant,
             TimeSpan.FromMilliseconds(100));
 
+        private static readonly TimeSpan SearchPatternMatchTimeout = TimeSpan.FromSeconds(1);
+        private const int MaxSearchPatternLength = 4096;
+
         readonly AdbcInfoCode[] infoSupportedCodes = new[] {
             AdbcInfoCode.DriverName,
             AdbcInfoCode.DriverVersion,
@@ -997,7 +1000,8 @@ namespace AdbcDrivers.BigQuery
             {
                 StringArray.Builder catalogNameBuilder = new StringArray.Builder();
                 List<IArrowArray?> catalogDbSchemasValues = new List<IArrowArray?>();
-                string catalogRegexp = PatternToRegEx(catalogPattern);
+                Regex? catalogRegex = CreateSearchPatternRegex(catalogPattern);
+                Regex? dbSchemaRegex = depth == GetObjectsDepth.Catalogs ? null : CreateSearchPatternRegex(dbSchemaPattern);
                 PagedEnumerable<ProjectList, CloudProject>? catalogs;
                 List<string> projectIds = new List<string>();
 
@@ -1021,7 +1025,7 @@ namespace AdbcDrivers.BigQuery
 
                 foreach (string projectId in projectIds)
                 {
-                    if (Regex.IsMatch(projectId, catalogRegexp))
+                    if (IsSearchPatternMatch(catalogRegex, projectId))
                     {
                         catalogNameBuilder.Append(projectId);
 
@@ -1032,7 +1036,7 @@ namespace AdbcDrivers.BigQuery
                         else
                         {
                             catalogDbSchemasValues.Add(GetDbSchemas(
-                                depth, projectId, dbSchemaPattern,
+                                depth, projectId, dbSchemaRegex,
                                 tableNamePattern, tableTypes, columnNamePattern));
                         }
                     }
@@ -1053,7 +1057,7 @@ namespace AdbcDrivers.BigQuery
         private StructArray GetDbSchemas(
             GetObjectsDepth depth,
             string catalog,
-            string? dbSchemaPattern,
+            Regex? dbSchemaRegex,
             string? tableNamePattern,
             IReadOnlyList<string>? tableTypes,
             string? columnNamePattern)
@@ -1064,8 +1068,6 @@ namespace AdbcDrivers.BigQuery
                 List<IArrowArray?> dbSchemaTablesValues = new List<IArrowArray?>();
                 ArrowBuffer.BitmapBuilder nullBitmapBuffer = new ArrowBuffer.BitmapBuilder();
                 int length = 0;
-
-                string dbSchemaRegexp = PatternToRegEx(dbSchemaPattern);
 
                 Func<Task<PagedEnumerable<DatasetList, BigQueryDataset>?>> func = () => Task.Run(() =>
                 {
@@ -1079,7 +1081,7 @@ namespace AdbcDrivers.BigQuery
                 {
                     foreach (BigQueryDataset schema in schemas)
                     {
-                        if (Regex.IsMatch(schema.Reference.DatasetId, dbSchemaRegexp))
+                        if (IsSearchPatternMatch(dbSchemaRegex, schema.Reference.DatasetId))
                         {
                             dbSchemaNameBuilder.Append(schema.Reference.DatasetId);
                             length++;
@@ -1519,28 +1521,94 @@ namespace AdbcDrivers.BigQuery
             if (pattern == null)
                 return ".*";
 
-            StringBuilder builder = new StringBuilder(@"\A");
-
-            foreach (char c in pattern)
+            if (pattern.Length > MaxSearchPatternLength)
             {
-                switch (c)
+                throw new AdbcException($"Search pattern exceeds the maximum allowed length of {MaxSearchPatternLength} characters.", AdbcStatusCode.InvalidArgument);
+            }
+
+            List<string> segments = new List<string>();
+            StringBuilder segment = new StringBuilder();
+            int i = 0;
+
+            while (i < pattern.Length)
+            {
+                if (pattern[i] == '%' || pattern[i] == '_')
                 {
-                    case '_':
-                        builder.Append('.');
-                        break;
-                    case '%':
-                        builder.Append(".*");
-                        break;
-                    default:
-                        builder.Append(Regex.Escape(c.ToString()));
-                        break;
+                    // Collapse contiguous '%'/'_' runs into m dots + one '%' to avoid redundant '.*' loops.
+                    int underscores = 0;
+                    bool hasPercent = false;
+
+                    while (i < pattern.Length && (pattern[i] == '%' || pattern[i] == '_'))
+                    {
+                        if (pattern[i] == '_')
+                            underscores++;
+                        else
+                            hasPercent = true;
+                        i++;
+                    }
+
+                    if (underscores == 1)
+                        segment.Append('.');
+                    else if (underscores > 1)
+                        segment.Append(".{").Append(underscores.ToString(CultureInfo.InvariantCulture)).Append('}');
+
+                    if (hasPercent)
+                    {
+                        segments.Add(segment.ToString());
+                        segment.Clear();
+                    }
+                }
+                else
+                {
+                    int literalStart = i;
+                    while (i < pattern.Length && pattern[i] != '%' && pattern[i] != '_')
+                        i++;
+
+                    segment.Append(Regex.Escape(pattern.Substring(literalStart, i - literalStart)));
                 }
             }
 
-            // \z rather than $, which in .NET also matches before a trailing newline.
+            segments.Add(segment.ToString());
+
+            // (?s) lets '.' match newlines like SQL LIKE; \z anchors strictly to end of string.
+            StringBuilder builder = new StringBuilder(@"(?s)\A");
+            builder.Append(segments[0]);
+
+            if (segments.Count > 1)
+            {
+                // Atomic groups prevent exponential backtracking across '%' wildcards on all .NET targets.
+                for (int s = 1; s < segments.Count - 1; s++)
+                {
+                    builder.Append("(?>.*?").Append(segments[s]).Append(')');
+                }
+
+                builder.Append(".*").Append(segments[segments.Count - 1]);
+            }
+
             builder.Append(@"\z");
 
             return builder.ToString();
+        }
+
+        private static Regex? CreateSearchPatternRegex(string? pattern) =>
+            pattern == null
+                ? null
+                : new Regex(PatternToRegEx(pattern), RegexOptions.CultureInvariant, SearchPatternMatchTimeout);
+
+        internal static bool IsSearchPatternMatch(Regex? regex, string input)
+        {
+            if (regex == null)
+                return true;
+
+            try
+            {
+                return regex.IsMatch(input);
+            }
+            catch (RegexMatchTimeoutException)
+            {
+                // Omit the inner exception so pattern and input strings are not exposed via exception properties.
+                throw new AdbcException("Search pattern evaluation timed out.", AdbcStatusCode.Timeout);
+            }
         }
 
         private string ToTypeName(string type, out string suffix)
