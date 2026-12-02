@@ -41,8 +41,16 @@ namespace AdbcDrivers.BigQuery
         public override AdbcConnection Connect(IReadOnlyDictionary<string, string>? properties)
         {
             BigQueryConnection connection = new BigQueryConnection(this.properties);
-            connection.Open();
-            return connection;
+            try
+            {
+                connection.Open();
+                return connection;
+            }
+            catch
+            {
+                connection.Dispose();
+                throw;
+            }
         }
     }
 }
