@@ -728,6 +728,85 @@ namespace AdbcDrivers.BigQuery.Tests.MockServer
             }
         }
 
+        [Fact]
+        public async Task DatabaseConnect_AppliesPerConnectionTokenProjectAndAutocommit()
+        {
+            using var mockServer = new BigQueryMockServer();
+            ConfigureSingleRowStorageResults(mockServer);
+
+            Dictionary<string, string> dbParams = CreateParameters(mockServer);
+            dbParams[BigQueryParameters.AccessToken] = "base-token";
+            dbParams[BigQueryParameters.ProjectId] = "base-project";
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(dbParams);
+
+            using (AdbcConnection tenantConn = database.Connect(new Dictionary<string, string>
+            {
+                [BigQueryParameters.AccessToken] = "tenant-token",
+                [BigQueryParameters.ProjectId] = "tenant-project",
+                [AdbcOptions.Connection.Autocommit] = AdbcOptions.Disabled,
+            }))
+            {
+                Assert.False(tenantConn.AutoCommit);
+
+                using AdbcStatement statement = tenantConn.CreateStatement();
+                statement.SqlQuery = "SELECT 42 AS value";
+                QueryResult result = statement.ExecuteQuery();
+                await AssertSingleRowAsync(result);
+
+                // All REST job inserts on this connection (session setup + BEGIN TRANSACTION + query) must use tenant-token.
+                Assert.NotEmpty(mockServer.RequestsOfKind(MockRequestKind.JobInsert));
+                Assert.All(mockServer.RequestsOfKind(MockRequestKind.JobInsert), r => Assert.Equal("tenant-token", r.AccessToken));
+                Assert.Contains("BEGIN TRANSACTION", mockServer.ExecutedQueries);
+            }
+
+            // Default connection from the same database still uses base-token and autocommit=true.
+            using (AdbcConnection defaultConn = database.Connect(null))
+            {
+                Assert.True(defaultConn.AutoCommit);
+
+                int beforeCount = mockServer.RequestsOfKind(MockRequestKind.JobInsert).Count;
+                using AdbcStatement statement = defaultConn.CreateStatement();
+                statement.SqlQuery = "SELECT 42 AS value";
+                QueryResult result = statement.ExecuteQuery();
+                await AssertSingleRowAsync(result);
+
+                MockRequest lastInsert = mockServer.RequestsOfKind(MockRequestKind.JobInsert).Last();
+                Assert.True(mockServer.RequestsOfKind(MockRequestKind.JobInsert).Count > beforeCount);
+                Assert.Equal("base-token", lastInsert.AccessToken);
+            }
+        }
+
+        [Fact]
+        public async Task SetOption_TestRestEndpoint_RejectedAndDoesNotRedirectTokenRefresh()
+        {
+            using var mockServer = new BigQueryMockServer();
+            ConfigureSingleRowStorageResults(mockServer);
+
+            Dictionary<string, string> parameters = CreateParameters(mockServer);
+            parameters[BigQueryParameters.AccessToken] = "token-1";
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(parameters);
+            using AdbcConnection connection = database.Connect(null);
+
+            AdbcException ex = Assert.Throws<AdbcException>(
+                () => connection.SetOption(BigQueryParameters.TestRestEndpoint, "127.0.0.1:1"));
+            Assert.Equal(AdbcStatusCode.InvalidState, ex.Status);
+
+            // Rotating access_token must still talk to the original mockServer endpoint.
+            connection.SetOption(BigQueryParameters.AccessToken, "token-2");
+
+            using AdbcStatement statement = connection.CreateStatement();
+            statement.SqlQuery = "SELECT 42 AS value";
+            QueryResult result = statement.ExecuteQuery();
+            await AssertSingleRowAsync(result);
+
+            MockRequest insert = Assert.Single(mockServer.RequestsOfKind(MockRequestKind.JobInsert));
+            Assert.Equal("token-2", insert.AccessToken);
+        }
+
     }
 }
 

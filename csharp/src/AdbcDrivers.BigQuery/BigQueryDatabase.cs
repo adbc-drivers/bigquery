@@ -21,6 +21,7 @@
 * limitations under the License.
 */
 
+using System;
 using System.Collections.Generic;
 using Apache.Arrow.Adbc;
 
@@ -35,21 +36,79 @@ namespace AdbcDrivers.BigQuery
 
         public BigQueryDatabase(IReadOnlyDictionary<string, string> properties)
         {
-            this.properties = properties;
+            this.properties = CopyProperties(properties);
         }
 
         public override AdbcConnection Connect(IReadOnlyDictionary<string, string>? properties)
         {
-            BigQueryConnection connection = new BigQueryConnection(this.properties);
+            IReadOnlyDictionary<string, string> mergedProperties = MergeProperties(this.properties, properties);
+            BigQueryConnection connection = new BigQueryConnection(mergedProperties);
             try
             {
                 connection.Open();
+                ApplyInitialConnectionOptions(connection, mergedProperties);
                 return connection;
             }
             catch
             {
                 connection.Dispose();
                 throw;
+            }
+        }
+
+        private static Dictionary<string, string> CopyProperties(IReadOnlyDictionary<string, string>? source)
+        {
+            Dictionary<string, string> copy = new Dictionary<string, string>();
+            if (source != null)
+            {
+                foreach (KeyValuePair<string, string> kvp in source)
+                {
+                    copy[kvp.Key] = kvp.Value;
+                }
+            }
+            return copy;
+        }
+
+        private static IReadOnlyDictionary<string, string> MergeProperties(
+            IReadOnlyDictionary<string, string> baseProperties,
+            IReadOnlyDictionary<string, string>? overrides)
+        {
+            if (overrides == null || overrides.Count == 0)
+            {
+                return baseProperties;
+            }
+
+            Dictionary<string, string> merged = CopyProperties(baseProperties);
+            foreach (KeyValuePair<string, string> kvp in overrides)
+            {
+                merged[kvp.Key] = kvp.Value;
+            }
+            return merged;
+        }
+
+        private static void ApplyInitialConnectionOptions(
+            BigQueryConnection connection,
+            IReadOnlyDictionary<string, string> mergedProperties)
+        {
+            if (mergedProperties.TryGetValue(AdbcOptions.Connection.Autocommit, out string? autoCommitValue))
+            {
+                bool autoCommit;
+                try
+                {
+                    autoCommit = AdbcOptions.GetEnabled(autoCommitValue);
+                }
+                catch (NotSupportedException ex)
+                {
+                    throw new AdbcException(
+                        $"Unsupported value '{autoCommitValue}' for option '{AdbcOptions.Connection.Autocommit}'.",
+                        AdbcStatusCode.InvalidArgument,
+                        ex);
+                }
+
+                if (!autoCommit)
+                {
+                    connection.AutoCommit = false;
+                }
             }
         }
     }

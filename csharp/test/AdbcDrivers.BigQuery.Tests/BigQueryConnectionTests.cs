@@ -1022,6 +1022,267 @@ namespace AdbcDrivers.BigQuery.Tests
 
         #endregion
 
+        #region Database Connect & SetOption Tests
+
+        [Fact]
+        public void Database_DefensivelyCopiesPropertiesOnOpen()
+        {
+            var dbProperties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "db-project",
+                [BigQueryParameters.AccessToken] = "db-token",
+            };
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(dbProperties);
+
+            // Mutate caller's dictionary after Open
+            dbProperties[BigQueryParameters.ProjectId] = "mutated-project";
+            dbProperties[BigQueryParameters.AccessToken] = "mutated-token";
+
+            using var connection = (BigQueryConnection)database.Connect(null);
+            Dictionary<string, string> connProps = GetPropertiesDictionary(connection);
+
+            Assert.Equal("db-project", connection.ProjectId);
+            Assert.Equal("db-token", connProps[BigQueryParameters.AccessToken]);
+        }
+
+        [Fact]
+        public void DatabaseConnect_MergesPerConnectionPropertiesOverDatabaseProperties()
+        {
+            var dbProperties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "db-project",
+                [BigQueryParameters.BillingProjectId] = "db-billing",
+                [BigQueryParameters.AccessToken] = "db-token",
+            };
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(dbProperties);
+
+            var connectionOverrides = new Dictionary<string, string>
+            {
+                [BigQueryParameters.ProjectId] = "tenant-project",
+                [BigQueryParameters.BillingProjectId] = "tenant-billing",
+                [BigQueryParameters.AccessToken] = "tenant-token",
+                [BigQueryParameters.Scopes] = "https://www.googleapis.com/auth/bigquery.readonly",
+            };
+
+            using (var tenantConn = (BigQueryConnection)database.Connect(connectionOverrides))
+            {
+                Dictionary<string, string> tenantProps = GetPropertiesDictionary(tenantConn);
+                Assert.Equal("tenant-billing", tenantConn.ProjectId);
+                Assert.Equal("tenant-project", tenantProps[BigQueryParameters.ProjectId]);
+                Assert.Equal("tenant-billing", tenantProps[BigQueryParameters.BillingProjectId]);
+                Assert.Equal("tenant-token", tenantProps[BigQueryParameters.AccessToken]);
+                Assert.Equal("https://www.googleapis.com/auth/bigquery.readonly", tenantProps[BigQueryParameters.Scopes]);
+            }
+
+            // Subsequent connection without overrides still sees original database defaults.
+            using (var defaultConn = (BigQueryConnection)database.Connect(null))
+            {
+                Dictionary<string, string> defaultProps = GetPropertiesDictionary(defaultConn);
+                Assert.Equal("db-billing", defaultConn.ProjectId);
+                Assert.Equal("db-project", defaultProps[BigQueryParameters.ProjectId]);
+                Assert.Equal("db-token", defaultProps[BigQueryParameters.AccessToken]);
+                Assert.False(defaultProps.ContainsKey(BigQueryParameters.Scopes));
+            }
+        }
+
+        [Fact]
+        public void DatabaseConnect_PropagatesPerConnectionImpersonationOverrideToSetCredential()
+        {
+            var dbProperties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "db-project",
+            };
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(dbProperties);
+
+            ArgumentException ex = Assert.Throws<ArgumentException>(() => database.Connect(new Dictionary<string, string>
+            {
+                [BigQueryParameters.ServiceAccountImpersonationEmail] = "tenant@tenant-project.iam.gserviceaccount.com",
+            }));
+            Assert.Contains(BigQueryParameters.ServiceAccountImpersonationEmail, ex.Message);
+        }
+
+        [Fact]
+        public void DatabaseConnect_AutocommitTrueOption_Succeeds()
+        {
+            var dbProperties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "db-project",
+            };
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(dbProperties);
+            using AdbcConnection connection = database.Connect(new Dictionary<string, string>
+            {
+                [AdbcOptions.Connection.Autocommit] = AdbcOptions.Enabled,
+            });
+
+            Assert.True(connection.AutoCommit);
+        }
+
+        [Fact]
+        public void DatabaseConnect_InvalidAutocommitOption_ThrowsInvalidArgument()
+        {
+            var dbProperties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "db-project",
+            };
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(dbProperties);
+
+            AdbcException ex = Assert.Throws<AdbcException>(() => database.Connect(new Dictionary<string, string>
+            {
+                [AdbcOptions.Connection.Autocommit] = "not-a-bool",
+            }));
+            Assert.Equal(AdbcStatusCode.InvalidArgument, ex.Status);
+        }
+
+        [Theory]
+        [InlineData(BigQueryParameters.ServiceAccountImpersonationEmail, "tenant@proj.iam.gserviceaccount.com")]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "127.0.0.1:8080")]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, "127.0.0.1:8081")]
+        [InlineData(BigQueryParameters.UniverseDomain, "s3nsapis.fr")]
+        [InlineData(BigQueryParameters.AllowUnknownUniverseDomain, "true")]
+        [InlineData(BigQueryParameters.AuthenticationType, "service")]
+        [InlineData(BigQueryParameters.JsonCredential, "{}")]
+        [InlineData(BigQueryParameters.Scopes, "https://www.googleapis.com/auth/bigquery.readonly")]
+        [InlineData(BigQueryParameters.ProjectId, "other-project")]
+        [InlineData(BigQueryParameters.BillingProjectId, "other-billing")]
+        [InlineData(BigQueryParameters.ProxyHost, "proxy.example.com")]
+        [InlineData(BigQueryParameters.ClientTimeout, "120")]
+        [InlineData(BigQueryParameters.LargeDecimalsAsString, "false")]
+        public void SetOption_ImmutableConnectionOption_ThrowsInvalidStateAndDoesNotMutateProperties(string key, string value)
+        {
+            var dbProperties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "initial-project",
+            };
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(dbProperties);
+            using var connection = (BigQueryConnection)database.Connect(null);
+
+            Dictionary<string, string> propsBefore = new Dictionary<string, string>(GetPropertiesDictionary(connection));
+
+            AdbcException ex = Assert.Throws<AdbcException>(() => connection.SetOption(key, value));
+            Assert.Equal(AdbcStatusCode.InvalidState, ex.Status);
+
+            Dictionary<string, string> propsAfter = GetPropertiesDictionary(connection);
+            Assert.Equal(propsBefore, propsAfter);
+        }
+
+        [Fact]
+        public void SetOption_UnknownOption_ThrowsNotImplementedAndDoesNotMutateProperties()
+        {
+            using var connection = new BigQueryConnection(CreateBaseProperties());
+            Dictionary<string, string> propsBefore = new Dictionary<string, string>(GetPropertiesDictionary(connection));
+
+            AdbcException ex = Assert.Throws<AdbcException>(() => connection.SetOption("adbc.bigquery.unknown_option", "value"));
+            Assert.Equal(AdbcStatusCode.NotImplemented, ex.Status);
+
+            Assert.Equal(propsBefore, GetPropertiesDictionary(connection));
+        }
+
+        [Fact]
+        public void SetOption_NullKey_ThrowsArgumentNullException()
+        {
+            using var connection = new BigQueryConnection(CreateBaseProperties());
+            Assert.Throws<ArgumentNullException>(() => connection.SetOption(null!, "value"));
+        }
+
+        [Theory]
+        [InlineData(BigQueryConstants.ServiceAccountAuthenticationType)]
+        [InlineData(BigQueryConstants.UserAuthenticationType)]
+        public void SetOption_AccessToken_OnNonAccessTokenAuth_ThrowsInvalidStateAndDoesNotMutateProperties(string authType)
+        {
+            var props = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = authType,
+                [BigQueryParameters.ProjectId] = "test-project",
+            };
+
+            using var connection = new BigQueryConnection(props);
+
+            AdbcException ex = Assert.Throws<AdbcException>(() => connection.SetOption(BigQueryParameters.AccessToken, "new-token"));
+            Assert.Equal(AdbcStatusCode.InvalidState, ex.Status);
+            Assert.False(GetPropertiesDictionary(connection).ContainsKey(BigQueryParameters.AccessToken));
+        }
+
+        [Fact]
+        public void SetOption_AccessToken_OnMockAuth_RebuildsClient()
+        {
+            var dbProperties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "test-project",
+                [BigQueryParameters.AccessToken] = "token-1",
+            };
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(dbProperties);
+            using var connection = (BigQueryConnection)database.Connect(null);
+            var originalClient = connection.Client;
+
+            connection.SetOption(BigQueryParameters.AccessToken, "token-2");
+
+            Assert.NotNull(connection.Client);
+            Assert.NotSame(originalClient, connection.Client);
+            Assert.Equal("token-2", GetPropertiesDictionary(connection)[BigQueryParameters.AccessToken]);
+        }
+
+        [Fact]
+        public void SetOption_AccessToken_RollsBackPropertyWhenUpdateFails()
+        {
+            // Missing audience_uri causes SetCredential() to throw during UpdateClientToken().
+            var props = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.EntraIdAuthenticationType,
+                [BigQueryParameters.ProjectId] = "test-project",
+                [BigQueryParameters.AccessToken] = "original-token",
+            };
+
+            using var connection = new BigQueryConnection(props);
+
+            Assert.Throws<ArgumentException>(() => connection.SetOption(BigQueryParameters.AccessToken, "failed-token"));
+            Assert.Equal("original-token", GetPropertiesDictionary(connection)[BigQueryParameters.AccessToken]);
+        }
+
+        [Fact]
+        public void SetOption_TraceParent_UpdatesTraceParent()
+        {
+            using var connection = new BigQueryConnection(CreateBaseProperties());
+            const string traceParent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+
+            connection.SetOption(AdbcOptions.Telemetry.TraceParent, traceParent);
+            Assert.Equal(traceParent, ((IActivityTracer)connection).TraceParent);
+
+            connection.SetOption(AdbcOptions.Telemetry.TraceParent, "");
+            Assert.Null(((IActivityTracer)connection).TraceParent);
+        }
+
+        [Fact]
+        public void SetOption_Autocommit_InvalidValue_ThrowsInvalidArgument()
+        {
+            using var connection = new BigQueryConnection(CreateBaseProperties());
+
+            AdbcException ex = Assert.Throws<AdbcException>(() => connection.SetOption(AdbcOptions.Connection.Autocommit, "invalid"));
+            Assert.Equal(AdbcStatusCode.InvalidArgument, ex.Status);
+        }
+
+        #endregion
+
         #region Helper Methods
 
         private static readonly Lazy<string> s_testRsaPrivateKeyPem = new Lazy<string>(GenerateEphemeralPkcs8Pem);
