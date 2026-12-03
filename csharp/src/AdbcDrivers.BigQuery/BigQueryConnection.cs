@@ -582,6 +582,14 @@ namespace AdbcDrivers.BigQuery
                     }
                 }
 
+                if (!authenticationType.Equals(BigQueryConstants.EntraIdAuthenticationType, StringComparison.OrdinalIgnoreCase) &&
+                    this.properties.TryGetValue(BigQueryParameters.ServiceAccountImpersonationEmail, out string? impersonationEmail) &&
+                    !string.IsNullOrEmpty(impersonationEmail))
+                {
+                    throw new ArgumentException(
+                        $"The '{BigQueryParameters.ServiceAccountImpersonationEmail}' parameter is only supported when '{BigQueryParameters.AuthenticationType}' is '{BigQueryConstants.EntraIdAuthenticationType}'.");
+                }
+
                 if (!string.IsNullOrEmpty(authenticationType) && authenticationType.Equals(BigQueryConstants.UserAuthenticationType, StringComparison.OrdinalIgnoreCase))
                 {
                     if (!this.properties.TryGetValue(BigQueryParameters.ClientId, out clientId))
