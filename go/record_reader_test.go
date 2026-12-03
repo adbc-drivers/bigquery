@@ -23,6 +23,7 @@
 package bigquery
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +32,8 @@ import (
 
 	"cloud.google.com/go/bigquery"
 	"github.com/apache/arrow-adbc/go/adbc"
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/flight"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/stretchr/testify/assert"
@@ -236,4 +239,204 @@ func TestIpcReaderFromArrowIteratorPropagatesReaderError(t *testing.T) {
 	require.True(t, ok)
 	require.Nil(t, rdr)
 	require.Nil(t, schema)
+}
+
+func TestArrowValueToQueryParameterValueListVariants(t *testing.T) {
+	tests := []struct {
+		name  string
+		build func(mem memory.Allocator) (arrow.Field, arrow.Array)
+	}{
+		{
+			name: "List",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewListBuilder(mem, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.Append(true)
+				b.ValueBuilder().(*array.Int64Builder).AppendValues([]int64{10, 20}, nil)
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+		{
+			name: "LargeList",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewLargeListBuilder(mem, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.Append(true)
+				b.ValueBuilder().(*array.Int64Builder).AppendValues([]int64{10, 20}, nil)
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+		{
+			name: "FixedSizeList",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewFixedSizeListBuilder(mem, 2, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.Append(true)
+				b.ValueBuilder().(*array.Int64Builder).AppendValues([]int64{10, 20}, nil)
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+		{
+			name: "ListView",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewListViewBuilder(mem, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.AppendWithSize(true, 2)
+				b.ValueBuilder().(*array.Int64Builder).AppendValues([]int64{10, 20}, nil)
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+		{
+			name: "LargeListView",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewLargeListViewBuilder(mem, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.AppendWithSize(true, 2)
+				b.ValueBuilder().(*array.Int64Builder).AppendValues([]int64{10, 20}, nil)
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer mem.AssertSize(t, 0)
+
+			field, arr := tc.build(mem)
+			defer arr.Release()
+
+			param, err := arrowValueToQueryParameterValue(field, arr, 0)
+			require.NoError(t, err)
+
+			qpv, ok := param.Value.(*bigquery.QueryParameterValue)
+			require.True(t, ok)
+			assert.Equal(t, "ARRAY", qpv.Type.TypeKind)
+			require.NotNil(t, qpv.Type.ArrayElementType)
+			assert.Equal(t, "INT64", qpv.Type.ArrayElementType.TypeKind)
+			require.Len(t, qpv.ArrayValue, 2)
+			assert.Equal(t, "10", qpv.ArrayValue[0].Value.(*bigquery.QueryParameterValue).Value)
+			assert.Equal(t, "20", qpv.ArrayValue[1].Value.(*bigquery.QueryParameterValue).Value)
+		})
+	}
+}
+
+func TestArrowValueToQueryParameterValueInvalidListOffsets(t *testing.T) {
+	newInt64Child := func(mem memory.Allocator) arrow.Array {
+		vb := array.NewInt64Builder(mem)
+		defer vb.Release()
+		vb.AppendValues([]int64{10, 20}, nil)
+		return vb.NewArray()
+	}
+
+	for _, tc := range []struct {
+		name    string
+		offsets []int32
+		sizes   []int32
+	}{
+		{name: "NonMonotonicListOffsets", offsets: []int32{2, 0}},
+		{name: "OutOfBoundsListOffsets", offsets: []int32{0, 10}},
+		{name: "NegativeListViewSize", offsets: []int32{0}, sizes: []int32{-1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer mem.AssertSize(t, 0)
+
+			child := newInt64Child(mem)
+			defer child.Release()
+
+			offsetsBuf := memory.NewResizableBuffer(mem)
+			defer offsetsBuf.Release()
+			offsetsBuf.Resize(len(tc.offsets) * arrow.Int32SizeBytes)
+			copy(arrow.Int32Traits.CastFromBytes(offsetsBuf.Bytes()), tc.offsets)
+
+			var (
+				dt  arrow.DataType
+				arr arrow.Array
+			)
+			if tc.sizes != nil {
+				sizesBuf := memory.NewResizableBuffer(mem)
+				defer sizesBuf.Release()
+				sizesBuf.Resize(len(tc.sizes) * arrow.Int32SizeBytes)
+				copy(arrow.Int32Traits.CastFromBytes(sizesBuf.Bytes()), tc.sizes)
+
+				dt = arrow.ListViewOf(arrow.PrimitiveTypes.Int64)
+				data := array.NewData(dt, 1, []*memory.Buffer{nil, offsetsBuf, sizesBuf}, []arrow.ArrayData{child.Data()}, 0, 0)
+				defer data.Release()
+				arr = array.NewListViewData(data)
+			} else {
+				dt = arrow.ListOf(arrow.PrimitiveTypes.Int64)
+				data := array.NewData(dt, 1, []*memory.Buffer{nil, offsetsBuf}, []arrow.ArrayData{child.Data()}, 0, 0)
+				defer data.Release()
+				arr = array.NewListData(data)
+			}
+			defer arr.Release()
+
+			_, err := arrowValueToQueryParameterValue(arrow.Field{Name: "p", Type: dt}, arr, 0)
+			requireStatus(t, err, adbc.StatusInvalidArgument)
+		})
+	}
+}
+
+func TestArrowValueToQueryParameterValueInvalidTimestampTimezone(t *testing.T) {
+	for _, isNull := range []bool{false, true} {
+		name := "NonNull"
+		if isNull {
+			name = "Null"
+		}
+		t.Run(name, func(t *testing.T) {
+			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer mem.AssertSize(t, 0)
+
+			tsType := &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "Invalid/Zone"}
+			b := array.NewTimestampBuilder(mem, tsType)
+			defer b.Release()
+			if isNull {
+				b.AppendNull()
+			} else {
+				b.Append(1_000_000)
+			}
+
+			arr := b.NewArray()
+			defer arr.Release()
+
+			_, err := arrowValueToQueryParameterValue(arrow.Field{Name: "ts", Type: tsType, Nullable: true}, arr, 0)
+			requireStatus(t, err, adbc.StatusInvalidArgument)
+		})
+	}
+}
+
+func TestNewRecordReaderMultiRowErrorDrainsAndWaitsCleanly(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+
+	srv := newAcceptedJobServer(t)
+	defer srv.close()
+	client, err := srv.client()
+	require.NoError(t, err)
+	defer func() { require.NoError(t, client.Close()) }()
+
+	schema := arrow.NewSchema([]arrow.Field{{Name: "p", Type: arrow.ListOf(arrow.PrimitiveTypes.Int64), Nullable: true}}, nil)
+	bldr := array.NewRecordBuilder(mem, schema)
+	defer bldr.Release()
+	lb := bldr.Field(0).(*array.ListBuilder)
+	lb.Append(true)
+	lb.ValueBuilder().(*array.Int64Builder).AppendValues([]int64{10, 20}, nil)
+	lb.AppendNull()
+
+	rec := bldr.NewRecordBatch()
+	defer rec.Release()
+	params, err := array.NewRecordReader(schema, []arrow.RecordBatch{rec})
+	require.NoError(t, err)
+
+	st := &statement{cnxn: &connectionImpl{client: client, ConnectionImplBase: connectionBaseForCancellationTest()}}
+	rdr, _, err := newRecordReader(context.Background(), quietLogger(), client, client.Query("UPDATE test SET value = 1 WHERE id IN UNNEST(?)"), params, OptionValueQueryParameterModePositional, mem, 1, 1, st)
+	requireStatus(t, err, adbc.StatusNotImplemented)
+	require.Nil(t, rdr)
+	assert.Len(t, srv.accepted, 1)
 }
