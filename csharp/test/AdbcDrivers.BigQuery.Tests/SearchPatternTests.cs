@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+using System;
+using System.Text.RegularExpressions;
 using Apache.Arrow.Adbc;
 using Xunit;
 
@@ -41,6 +43,28 @@ namespace AdbcDrivers.BigQuery.Tests
         // Anchored at both ends: a pattern must match the whole name.
         [InlineData("my", "my_table", false)]
         [InlineData("table", "my_table", false)]
+        [InlineData("", "", true)]
+        [InlineData("", "a", false)]
+        // Coalesced and multi-segment wildcards.
+        [InlineData("%%%", "anything", true)]
+        [InlineData("%_%", "", false)]
+        [InlineData("%_%", "a", true)]
+        [InlineData("_%_", "a", false)]
+        [InlineData("_%_", "ab", true)]
+        [InlineData("a%_%b", "ab", false)]
+        [InlineData("a%_%b", "axb", true)]
+        [InlineData("%a%_%b%", "ab", false)]
+        [InlineData("%a%_%b%", "axb", true)]
+        [InlineData("%aba%ba", "ababa", true)]
+        // Singleline parity with SQL LIKE and strict \z end anchoring.
+        [InlineData("%", "foo\nbar", true)]
+        [InlineData("foo_bar", "foo\nbar", true)]
+        [InlineData("my_table", "my_table\n", false)]
+        // Metacharacters adjacent to underscore quantifiers remain literal.
+        [InlineData("_{2}", "x{2}", true)]
+        [InlineData("_{2}", "xx", false)]
+        [InlineData("__?", "ab?", true)]
+        [InlineData("__?", "a", false)]
         public void PatternMatchesTheSameWayLikeWould(string pattern, string name, bool expected)
         {
             string regex = BigQueryConnection.PatternToRegEx(pattern);
@@ -93,6 +117,39 @@ namespace AdbcDrivers.BigQuery.Tests
         public void NullPatternMatchesEverything()
         {
             Assert.Matches(BigQueryConnection.PatternToRegEx(null), "anything at all");
+        }
+
+        [Theory]
+        [InlineData("%_%_%_%_%_%_%_%_%_%_%_%_%_%_%_%_%_%_%_%_%_%_%_%_%_!", "blockchain_analytics_ethereum_mainnet_us")]
+        [InlineData("%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a%a!", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")]
+        public void RepeatedWildcardPatternsCompletePromptly(string pattern, string input)
+        {
+            Regex regex = new Regex(
+                BigQueryConnection.PatternToRegEx(pattern),
+                RegexOptions.CultureInvariant,
+                TimeSpan.FromSeconds(1));
+
+            Assert.False(BigQueryConnection.IsSearchPatternMatch(regex, input));
+        }
+
+        [Fact]
+        public void OversizedPatternIsRejected()
+        {
+            Assert.NotNull(BigQueryConnection.PatternToRegEx(new string('a', 4096)));
+
+            AdbcException exception = Assert.Throws<AdbcException>(
+                () => BigQueryConnection.PatternToRegEx(new string('a', 4097)));
+            Assert.Equal(AdbcStatusCode.InvalidArgument, exception.Status);
+        }
+
+        [Fact]
+        public void TimedOutPatternMatchThrowsAdbcTimeoutException()
+        {
+            Regex backtrackingRegex = new Regex(@"(a+)+$", RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(1));
+            AdbcException exception = Assert.Throws<AdbcException>(
+                () => BigQueryConnection.IsSearchPatternMatch(backtrackingRegex, new string('a', 35) + "!"));
+            Assert.Equal(AdbcStatusCode.Timeout, exception.Status);
+            Assert.Null(exception.InnerException);
         }
 
         [Theory]
