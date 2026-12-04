@@ -634,8 +634,16 @@ namespace AdbcDrivers.BigQuery
                         $"The '{BigQueryParameters.ServiceAccountImpersonationEmail}' parameter is only supported when '{BigQueryParameters.AuthenticationType}' is '{BigQueryConstants.EntraIdAuthenticationType}'.");
                 }
 
+                GoogleCredential credential;
+
                 if (!string.IsNullOrEmpty(authenticationType) && authenticationType.Equals(BigQueryConstants.UserAuthenticationType, StringComparison.OrdinalIgnoreCase))
                 {
+                    if (!string.Equals(EffectiveUniverseDomain, BigQueryConstants.DefaultUniverseDomain, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new ArgumentException(
+                            $"The '{BigQueryConstants.UserAuthenticationType}' authentication type is only supported in the default '{BigQueryConstants.DefaultUniverseDomain}' universe domain.");
+                    }
+
                     if (!this.properties.TryGetValue(BigQueryParameters.ClientId, out clientId))
                         throw new ArgumentException($"The {BigQueryParameters.ClientId} parameter is not present");
 
@@ -645,7 +653,7 @@ namespace AdbcDrivers.BigQuery
                     if (!this.properties.TryGetValue(BigQueryParameters.RefreshToken, out refreshToken))
                         throw new ArgumentException($"The {BigQueryParameters.RefreshToken} parameter is not present");
 
-                    Credential = ApplyScopes(GoogleCredential.FromAccessToken(GetAccessToken(clientId, clientSecret, refreshToken, tokenEndpoint)));
+                    credential = ApplyScopes(GoogleCredential.FromAccessToken(GetAccessToken(clientId, clientSecret, refreshToken, tokenEndpoint)));
                 }
                 else if (!string.IsNullOrEmpty(authenticationType) && authenticationType.Equals(BigQueryConstants.EntraIdAuthenticationType, StringComparison.OrdinalIgnoreCase))
                 {
@@ -655,8 +663,8 @@ namespace AdbcDrivers.BigQuery
                     if (!this.properties.TryGetValue(BigQueryParameters.AudienceUri, out audienceUri))
                         throw new ArgumentException($"The {BigQueryParameters.AudienceUri} parameter is not present");
 
-                    Credential = ApplyScopes(GoogleCredential.FromAccessToken(
-                        ImpersonateIfRequested(TradeEntraIdTokenForBigQueryToken(audienceUri, accessToken, activity), activity)));
+                    credential = ApplyUniverseDomain(ApplyScopes(GoogleCredential.FromAccessToken(
+                        ImpersonateIfRequested(TradeEntraIdTokenForBigQueryToken(audienceUri, accessToken, activity), activity))));
                 }
                 else if (!string.IsNullOrEmpty(authenticationType) && authenticationType.Equals(BigQueryConstants.ServiceAccountAuthenticationType, StringComparison.OrdinalIgnoreCase))
                 {
@@ -665,7 +673,14 @@ namespace AdbcDrivers.BigQuery
                     if (!this.properties.TryGetValue(BigQueryParameters.JsonCredential, out json))
                         throw new ArgumentException($"The {BigQueryParameters.JsonCredential} parameter is not present");
 
-                    Credential = ApplyScopes(CreateServiceAccountCredential(json));
+                    credential = ApplyScopes(CreateServiceAccountCredential(json));
+
+                    string credentialUniverseDomain = credential.GetUniverseDomain();
+                    if (!string.Equals(credentialUniverseDomain, EffectiveUniverseDomain, StringComparison.OrdinalIgnoreCase))
+                    {
+                        throw new ArgumentException(
+                            $"The credential universe domain '{credentialUniverseDomain}' does not match the configured universe domain '{EffectiveUniverseDomain}'.");
+                    }
                 }
                 else if (!string.IsNullOrEmpty(authenticationType) && authenticationType.Equals(BigQueryConstants.MockAuthenticationType, StringComparison.OrdinalIgnoreCase))
                 {
@@ -674,28 +689,37 @@ namespace AdbcDrivers.BigQuery
                     {
                         accessToken = "mock-token";
                     }
-                    Credential = ApplyScopes(GoogleCredential.FromAccessToken(accessToken));
+                    credential = ApplyUniverseDomain(ApplyScopes(GoogleCredential.FromAccessToken(accessToken)));
                 }
                 else
                 {
                     throw new ArgumentException($"{authenticationType} is not a valid authenticationType");
                 }
 
-                // The client libraries reject a credential whose universe differs from the client's.
-                // Credentials built from an access token default to googleapis.com, so move them to the
-                // configured universe. JSON credentials issued for that universe already match.
-                if (UniverseDomain != null &&
-                    !string.Equals(Credential.GetUniverseDomain(), UniverseDomain, StringComparison.OrdinalIgnoreCase))
-                {
-                    Credential = Credential.CreateWithUniverseDomain(UniverseDomain);
-                }
-
                 Google.Apis.Http.HttpClientFactory? proxyHttpClientFactory = ProxyManager.CreateHttpClientFactory(_proxyConfiguration);
                 if (proxyHttpClientFactory != null)
                 {
-                    Credential = Credential.CreateWithHttpClientFactory(proxyHttpClientFactory);
+                    credential = credential.CreateWithHttpClientFactory(proxyHttpClientFactory);
                 }
+
+                Credential = credential;
             }, ClassName + "." + nameof(SetCredential));
+        }
+
+        /// <summary>
+        /// Binds an access-token-based credential (which defaults to googleapis.com) to the
+        /// configured universe domain. Service account JSON credentials carry their own
+        /// universe_domain and must never be relabeled here.
+        /// </summary>
+        private GoogleCredential ApplyUniverseDomain(GoogleCredential credential)
+        {
+            if (UniverseDomain != null &&
+                !string.Equals(credential.GetUniverseDomain(), UniverseDomain, StringComparison.OrdinalIgnoreCase))
+            {
+                return credential.CreateWithUniverseDomain(UniverseDomain);
+            }
+
+            return credential;
         }
 
         private static readonly HashSet<string> s_immutableConnectionOptions = new HashSet<string>(StringComparer.Ordinal)
