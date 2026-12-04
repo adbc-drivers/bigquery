@@ -854,7 +854,8 @@ namespace AdbcDrivers.BigQuery.Tests
 
         private static string GenerateEphemeralPkcs8Pem()
         {
-            using RSA rsa = RSA.Create(2048);
+            using RSA rsa = RSA.Create();
+            rsa.KeySize = 2048;
             RSAParameters p = rsa.ExportParameters(true);
 
             byte[] pkcs1 = EncodeDerSequence(
