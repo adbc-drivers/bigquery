@@ -18,16 +18,23 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
+using System.Net;
 using System.Net.Http;
+using System.Net.Http.Headers;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using Apache.Arrow.Adbc;
 using Apache.Arrow.Adbc.Telemetry.Traces.Listeners;
 using Apache.Arrow.Adbc.Tracing;
+using Google.Api.Gax.Grpc;
 using Google.Apis.Auth.OAuth2;
+using Google.Cloud.BigQuery.Storage.V1;
 using Google.Cloud.BigQuery.V2;
+using Grpc.Core;
 using Xunit;
 
 namespace AdbcDrivers.BigQuery.Tests
@@ -1329,6 +1336,7 @@ namespace AdbcDrivers.BigQuery.Tests
             AccessTokenWithHeaders tokenWithHeaders = await tokenAccess.GetAccessTokenWithHeadersForRequestAsync();
 
             Assert.True(tokenWithHeaders.Headers.TryGetValue("x-goog-user-project", out IReadOnlyList<string>? values));
+            Assert.NotNull(values);
             Assert.Equal("tenant-billing-project", Assert.Single(values));
 
             var readClientMgr = new TokenProtectedReadClientManger(
@@ -1351,6 +1359,172 @@ namespace AdbcDrivers.BigQuery.Tests
 
             Assert.NotNull(connection.Credential);
             Assert.Equal("base-cred-project", ((ServiceAccountCredential)connection.Credential!.UnderlyingCredential).QuotaProject);
+        }
+
+        [Fact]
+        public async Task StorageReadClient_AuthenticatedRequest_SendsBillingProjectMetadata_InitialAndAfterUpdateCredential()
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.AccessToken] = "initial-read-token",
+                [BigQueryParameters.ProjectId] = "shared-data-project",
+                [BigQueryParameters.BillingProjectId] = "tenant-billing-project",
+            };
+
+            using var connection = new BigQueryConnection(properties);
+            connection.Open();
+
+            using var handler = new CapturingGrpcHttpHandler();
+            GrpcAdapter adapter = GrpcNetClientAdapter.Default.WithAdditionalOptions(options =>
+            {
+                options.HttpHandler = handler;
+                options.DisposeHttpClient = false;
+            });
+
+            var readClientMgr = new TokenProtectedReadClientManger(
+                connection.Credential!,
+                quotaProject: connection.BillingProjectId,
+                grpcAdapterOverride: adapter);
+
+            var request = new CreateReadSessionRequest
+            {
+                Parent = "projects/tenant-billing-project",
+                ReadSession = new ReadSession
+                {
+                    Table = "projects/shared-data-project/datasets/ds/tables/tbl",
+                    DataFormat = DataFormat.Arrow,
+                },
+            };
+
+            RpcException initialEx = await Assert.ThrowsAsync<RpcException>(() =>
+                readClientMgr.ReadClient.CreateReadSessionAsync(request));
+            Assert.Equal(StatusCode.InvalidArgument, initialEx.StatusCode);
+
+            // Simulate a token refresh where the new credential has no quota project attached.
+            readClientMgr.UpdateCredential(GoogleCredential.FromAccessToken("refreshed-read-token"));
+
+            RpcException refreshedEx = await Assert.ThrowsAsync<RpcException>(() =>
+                readClientMgr.ReadClient.CreateReadSessionAsync(request));
+            Assert.Equal(StatusCode.InvalidArgument, refreshedEx.StatusCode);
+
+            // Simulate a token refresh where the new credential carries a different embedded quota project.
+            readClientMgr.UpdateCredential(
+                GoogleCredential.FromAccessToken("overridden-read-token").CreateWithQuotaProject("other-quota-project"));
+
+            RpcException overriddenEx = await Assert.ThrowsAsync<RpcException>(() =>
+                readClientMgr.ReadClient.CreateReadSessionAsync(request));
+            Assert.Equal(StatusCode.InvalidArgument, overriddenEx.StatusCode);
+
+            Assert.Equal(3, handler.CapturedRequests.Count);
+
+            Assert.Equal("Bearer initial-read-token", handler.CapturedRequests[0].Authorization);
+            Assert.Equal("tenant-billing-project", handler.CapturedRequests[0].QuotaProject);
+
+            Assert.Equal("Bearer refreshed-read-token", handler.CapturedRequests[1].Authorization);
+            Assert.Equal("tenant-billing-project", handler.CapturedRequests[1].QuotaProject);
+
+            Assert.Equal("Bearer overridden-read-token", handler.CapturedRequests[2].Authorization);
+            Assert.Equal("tenant-billing-project", handler.CapturedRequests[2].QuotaProject);
+        }
+
+        [Fact]
+        public async Task StorageWriteClient_AuthenticatedRequest_SendsBillingProjectMetadata()
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.AccessToken] = "write-access-token",
+                [BigQueryParameters.ProjectId] = "shared-data-project",
+                [BigQueryParameters.BillingProjectId] = "tenant-billing-project",
+            };
+
+            using var connection = new BigQueryConnection(properties);
+            connection.Open();
+
+            using var handler = new CapturingGrpcHttpHandler();
+            GrpcAdapter adapter = GrpcNetClientAdapter.Default.WithAdditionalOptions(options =>
+            {
+                options.HttpHandler = handler;
+                options.DisposeHttpClient = false;
+            });
+
+            using var statement = (BigQueryStatement)connection.CreateStatement();
+            BigQueryWriteClient writeClient = statement.CreateBigQueryWriteClient(adapter);
+
+            var request = new CreateWriteStreamRequest
+            {
+                Parent = "projects/shared-data-project/datasets/ds/tables/tbl",
+                WriteStream = new WriteStream { Type = WriteStream.Types.Type.Committed },
+            };
+
+            RpcException ex = await Assert.ThrowsAsync<RpcException>(() =>
+                writeClient.CreateWriteStreamAsync(request));
+            Assert.Equal(StatusCode.InvalidArgument, ex.StatusCode);
+
+            CapturedGrpcRequest captured = Assert.Single(handler.CapturedRequests);
+            Assert.Equal("Bearer write-access-token", captured.Authorization);
+            Assert.Equal("tenant-billing-project", captured.QuotaProject);
+        }
+
+        [Fact]
+        public async Task StorageClients_AuthenticatedRequests_OmitBillingProjectMetadata_WhenBillingProjectIdNotConfigured()
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.AccessToken] = "no-billing-token",
+                [BigQueryParameters.ProjectId] = "shared-data-project",
+            };
+
+            using var connection = new BigQueryConnection(properties);
+            connection.Open();
+
+            using var handler = new CapturingGrpcHttpHandler();
+            GrpcAdapter adapter = GrpcNetClientAdapter.Default.WithAdditionalOptions(options =>
+            {
+                options.HttpHandler = handler;
+                options.DisposeHttpClient = false;
+            });
+
+            var readClientMgr = new TokenProtectedReadClientManger(
+                connection.Credential!,
+                quotaProject: connection.BillingProjectId,
+                grpcAdapterOverride: adapter);
+
+            var readRequest = new CreateReadSessionRequest
+            {
+                Parent = "projects/shared-data-project",
+                ReadSession = new ReadSession
+                {
+                    Table = "projects/shared-data-project/datasets/ds/tables/tbl",
+                    DataFormat = DataFormat.Arrow,
+                },
+            };
+
+            await Assert.ThrowsAsync<RpcException>(() =>
+                readClientMgr.ReadClient.CreateReadSessionAsync(readRequest));
+
+            readClientMgr.UpdateCredential(GoogleCredential.FromAccessToken("refreshed-no-billing-token"));
+            await Assert.ThrowsAsync<RpcException>(() =>
+                readClientMgr.ReadClient.CreateReadSessionAsync(readRequest));
+
+            using var statement = (BigQueryStatement)connection.CreateStatement();
+            BigQueryWriteClient writeClient = statement.CreateBigQueryWriteClient(adapter);
+            await Assert.ThrowsAsync<RpcException>(() =>
+                writeClient.CreateWriteStreamAsync(new CreateWriteStreamRequest
+                {
+                    Parent = "projects/shared-data-project/datasets/ds/tables/tbl",
+                    WriteStream = new WriteStream { Type = WriteStream.Types.Type.Committed },
+                }));
+
+            Assert.Equal(3, handler.CapturedRequests.Count);
+            Assert.Equal("Bearer no-billing-token", handler.CapturedRequests[0].Authorization);
+            Assert.Null(handler.CapturedRequests[0].QuotaProject);
+            Assert.Equal("Bearer refreshed-no-billing-token", handler.CapturedRequests[1].Authorization);
+            Assert.Null(handler.CapturedRequests[1].QuotaProject);
+            Assert.Equal("Bearer no-billing-token", handler.CapturedRequests[2].Authorization);
+            Assert.Null(handler.CapturedRequests[2].QuotaProject);
         }
 
         #endregion
@@ -1392,6 +1566,43 @@ namespace AdbcDrivers.BigQuery.Tests
             }
 
             return JsonSerializer.Serialize(payload);
+        }
+
+        private sealed class CapturedGrpcRequest
+        {
+            public string? Authorization { get; set; }
+            public string? QuotaProject { get; set; }
+        }
+
+        private sealed class CapturingGrpcHttpHandler : HttpMessageHandler
+        {
+            public List<CapturedGrpcRequest> CapturedRequests { get; } = new List<CapturedGrpcRequest>();
+
+            protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            {
+                string? authorization = request.Headers.TryGetValues("authorization", out IEnumerable<string>? authValues) && authValues != null
+                    ? authValues.SingleOrDefault()
+                    : null;
+                string? quotaProject = request.Headers.TryGetValues("x-goog-user-project", out IEnumerable<string>? quotaValues) && quotaValues != null
+                    ? quotaValues.SingleOrDefault()
+                    : null;
+
+                CapturedRequests.Add(new CapturedGrpcRequest
+                {
+                    Authorization = authorization,
+                    QuotaProject = quotaProject,
+                });
+
+                var response = new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Version = new Version(2, 0),
+                    Content = new ByteArrayContent(Array.Empty<byte>()),
+                };
+                response.Content.Headers.ContentType = new MediaTypeHeaderValue("application/grpc");
+                response.Headers.Add("grpc-status", "3");
+                response.Headers.Add("grpc-message", "Captured by test handler");
+                return Task.FromResult(response);
+            }
         }
 
         private static string GenerateEphemeralPkcs8Pem()

@@ -1436,7 +1436,7 @@ namespace AdbcDrivers.BigQuery
                 cancellationToken: context.CancellationToken).ConfigureAwait(false);
         }
 
-        internal BigQueryWriteClient CreateBigQueryWriteClient()
+        internal BigQueryWriteClient CreateBigQueryWriteClient(Google.Api.Gax.Grpc.GrpcAdapter? grpcAdapterOverride = null)
         {
             var builder = new BigQueryWriteClientBuilder();
             builder.Settings = new BigQueryWriteSettings
@@ -1445,7 +1445,7 @@ namespace AdbcDrivers.BigQuery
             };
             string? billingProjectId = this.bigQueryConnection.BillingProjectId;
             string? endpoint = this.bigQueryConnection.TestStorageEndpoint;
-            Google.Api.Gax.Grpc.GrpcAdapter? grpcAdapter = ProxyManager.CreateGrpcAdapter(this.bigQueryConnection.ProxyConfiguration);
+            Google.Api.Gax.Grpc.GrpcAdapter? grpcAdapter = grpcAdapterOverride ?? ProxyManager.CreateGrpcAdapter(this.bigQueryConnection.ProxyConfiguration);
 
             if (grpcAdapter != null)
             {
