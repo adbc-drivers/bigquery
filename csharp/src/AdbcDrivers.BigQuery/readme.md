@@ -134,7 +134,7 @@ The following parameters can be used to configure the driver behavior. The param
 &nbsp;&nbsp;&nbsp;&nbsp;Optional. Sets the timeout (in seconds) for the BigQueryClient. Similar to a ConnectionTimeout.
 
 **adbc.bigquery.auth_json_credential**<br>
-&nbsp;&nbsp;&nbsp;&nbsp;Required if using `service` authentication. This value is passed to the [GoogleCredential.FromJson](https://cloud.google.com/dotnet/docs/reference/Google.Apis/latest/Google.Apis.Auth.OAuth2.GoogleCredential#Google_Apis_Auth_OAuth2_GoogleCredential_FromJson_System_String) method.
+&nbsp;&nbsp;&nbsp;&nbsp;Required if using `service` authentication. Must be a `service_account` JSON credential whose `token_uri` (when present) matches the expected Google OAuth2 token endpoint for the configured universe domain.
 
 **adbc.bigquery.get_query_results_options.timeout**<br>
 &nbsp;&nbsp;&nbsp;&nbsp;Optional. Sets the timeout (in seconds) for the GetQueryResultsOptions value. If not set, defaults to 5 minutes. Similar to a CommandTimeout.

@@ -16,7 +16,11 @@
 
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Reflection;
+using System.Security.Cryptography;
+using System.Text.Json;
+using Google.Apis.Auth.OAuth2;
 using Xunit;
 
 namespace AdbcDrivers.BigQuery.Tests
@@ -636,7 +640,304 @@ namespace AdbcDrivers.BigQuery.Tests
 
         #endregion
 
+        #region Service Account JSON Validation Tests
+
+        [Fact]
+        public void SetCredential_ServiceAccount_RejectsExternalAccountFileSource()
+        {
+            string externalAccountJson = JsonSerializer.Serialize(new
+            {
+                type = "external_account",
+                audience = "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr",
+                subject_token_type = "urn:ietf:params:oauth:token-type:jwt",
+                token_url = "https://127.0.0.1:8443/sts",
+                credential_source = new { file = "/etc/hostname" },
+            });
+
+            var properties = CreateBaseProperties();
+            properties[BigQueryParameters.JsonCredential] = externalAccountJson;
+
+            using var connection = new BigQueryConnection(properties);
+
+            ArgumentException ex = Assert.Throws<ArgumentException>(() => connection.SetCredential());
+            Assert.Contains("service_account", ex.Message);
+            Assert.Null(connection.Credential);
+        }
+
+        [Fact]
+        public void SetCredential_ServiceAccount_RejectsExternalAccountUrlSource()
+        {
+            string externalAccountJson = JsonSerializer.Serialize(new
+            {
+                type = "external_account",
+                audience = "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr",
+                subject_token_type = "urn:ietf:params:oauth:token-type:jwt",
+                token_url = "https://127.0.0.1:8443/sts",
+                credential_source = new
+                {
+                    url = "http://169.254.169.254/computeMetadata/v1/instance/service-accounts/default/token",
+                    headers = new Dictionary<string, string> { ["Metadata-Flavor"] = "Google" },
+                },
+            });
+
+            var properties = CreateBaseProperties();
+            properties[BigQueryParameters.JsonCredential] = externalAccountJson;
+
+            using var connection = new BigQueryConnection(properties);
+
+            Assert.Throws<ArgumentException>(() => connection.SetCredential());
+            Assert.Null(connection.Credential);
+        }
+
+        [Fact]
+        public void SetCredential_ServiceAccount_RejectsExternalAccountAwsSource()
+        {
+            string externalAccountJson = JsonSerializer.Serialize(new
+            {
+                type = "external_account",
+                audience = "//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr",
+                subject_token_type = "urn:ietf:params:aws:token-type:aws4_request",
+                token_url = "https://127.0.0.1:8443/sts",
+                credential_source = new
+                {
+                    environment_id = "aws1",
+                    regional_cred_verification_url = "https://sts.{region}.amazonaws.com?Action=GetCallerIdentity&Version=2011-06-15",
+                },
+            });
+
+            var properties = CreateBaseProperties();
+            properties[BigQueryParameters.JsonCredential] = externalAccountJson;
+
+            using var connection = new BigQueryConnection(properties);
+
+            Assert.Throws<ArgumentException>(() => connection.SetCredential());
+            Assert.Null(connection.Credential);
+        }
+
+        [Theory]
+        [InlineData("{\"type\":\"authorized_user\",\"client_id\":\"id\",\"client_secret\":\"secret\",\"refresh_token\":\"rt\"}")]
+        [InlineData("{\"type\":\"impersonated_service_account\",\"service_account_impersonation_url\":\"https://attacker.example/token\",\"source_credentials\":{\"type\":\"authorized_user\"}}")]
+        [InlineData("{\"type\":\"\"}")]
+        [InlineData("{}")]
+        [InlineData("not-json")]
+        [InlineData("")]
+        [InlineData("   ")]
+        public void SetCredential_ServiceAccount_RejectsUnsupportedOrInvalidJson(string credentialJson)
+        {
+            var properties = CreateBaseProperties();
+            properties[BigQueryParameters.JsonCredential] = credentialJson;
+
+            using var connection = new BigQueryConnection(properties);
+
+            Assert.Throws<ArgumentException>(() => connection.SetCredential());
+            Assert.Null(connection.Credential);
+        }
+
+        [Theory]
+        [InlineData("https://attacker.example/token", null)]
+        [InlineData("http://oauth2.googleapis.com/token", null)]
+        [InlineData("https://oauth2.s3nsapis.fr/token", null)]
+        [InlineData("https://oauth2.googleapis.com/token", "s3nsapis.fr")]
+        [InlineData("https://accounts.google.com/o/oauth2/token", "s3nsapis.fr")]
+        [InlineData("https://oauth2.googleapis.com/token?extra=1", null)]
+        [InlineData("https://oauth2.googleapis.com/token#frag", null)]
+        [InlineData("https://user:pass@oauth2.googleapis.com/token", null)]
+        [InlineData("https://oauth2.googleapis.com:8443/token", null)]
+        [InlineData("https://oauth2.googleapis.com/other", null)]
+        [InlineData("   ", null)]
+        public void SetCredential_ServiceAccount_RejectsDisallowedTokenUri(string tokenUri, string? universeDomain)
+        {
+            var properties = CreateBaseProperties();
+            properties[BigQueryParameters.JsonCredential] = CreateTestServiceAccountJson(
+                universeDomain: universeDomain,
+                tokenUri: tokenUri);
+
+            if (universeDomain != null)
+            {
+                properties[BigQueryParameters.UniverseDomain] = universeDomain;
+            }
+
+            using var connection = new BigQueryConnection(properties);
+
+            Assert.Throws<ArgumentException>(() => connection.SetCredential());
+            Assert.Null(connection.Credential);
+        }
+
+        [Fact]
+        public void SetCredential_ServiceAccount_RejectsHttpTokenUriEvenWhenUnknownUniverseAllowed()
+        {
+            var properties = CreateBaseProperties();
+            properties[BigQueryParameters.UniverseDomain] = "example.goog";
+            properties[BigQueryParameters.AllowUnknownUniverseDomain] = "true";
+            properties[BigQueryParameters.JsonCredential] = CreateTestServiceAccountJson(
+                universeDomain: "example.goog",
+                tokenUri: "http://oauth2.example.goog/token");
+
+            using var connection = new BigQueryConnection(properties);
+
+            Assert.Throws<ArgumentException>(() => connection.SetCredential());
+            Assert.Null(connection.Credential);
+        }
+
+        [Theory]
+        [InlineData(null, null, false)]
+        [InlineData("https://oauth2.googleapis.com/token", null, false)]
+        [InlineData("https://accounts.google.com/o/oauth2/token", null, false)]
+        [InlineData("https://oauth2.s3nsapis.fr/token", "s3nsapis.fr", false)]
+        [InlineData("https://auth.example.goog/custom/token", "example.goog", true)]
+        public void SetCredential_ServiceAccount_AcceptsValidServiceAccountJson(
+            string? tokenUri,
+            string? universeDomain,
+            bool allowUnknownUniverseDomain)
+        {
+            var properties = CreateBaseProperties();
+            properties[BigQueryParameters.JsonCredential] = CreateTestServiceAccountJson(
+                universeDomain: universeDomain,
+                tokenUri: tokenUri,
+                includeTokenUri: tokenUri != null);
+
+            if (universeDomain != null)
+            {
+                properties[BigQueryParameters.UniverseDomain] = universeDomain;
+            }
+
+            if (allowUnknownUniverseDomain)
+            {
+                properties[BigQueryParameters.AllowUnknownUniverseDomain] = "true";
+            }
+
+            using var connection = new BigQueryConnection(properties);
+            connection.SetCredential();
+
+            Assert.NotNull(connection.Credential);
+            ServiceAccountCredential saCredential = Assert.IsType<ServiceAccountCredential>(connection.Credential!.UnderlyingCredential);
+            if (tokenUri != null)
+            {
+                Assert.Equal(tokenUri, saCredential.TokenServerUrl);
+            }
+        }
+
+        #endregion
+
         #region Helper Methods
+
+        private static readonly Lazy<string> s_testRsaPrivateKeyPem = new Lazy<string>(GenerateEphemeralPkcs8Pem);
+
+        private static string CreateTestServiceAccountJson(
+            string? universeDomain = null,
+            string? tokenUri = null,
+            bool includeTokenUri = true)
+        {
+            string effectiveUniverse = universeDomain ?? BigQueryConstants.DefaultUniverseDomain;
+            var payload = new Dictionary<string, string>
+            {
+                ["type"] = "service_account",
+                ["project_id"] = "test-project",
+                ["private_key_id"] = "test-key-id",
+                ["private_key"] = s_testRsaPrivateKeyPem.Value,
+                ["client_email"] = "test-sa@test-project.iam.gserviceaccount.com",
+                ["client_id"] = "123456789012345678901",
+            };
+
+            if (includeTokenUri)
+            {
+                payload["token_uri"] = tokenUri ?? $"https://oauth2.{effectiveUniverse}/token";
+            }
+
+            if (universeDomain != null)
+            {
+                payload["universe_domain"] = universeDomain;
+            }
+
+            return JsonSerializer.Serialize(payload);
+        }
+
+        private static string GenerateEphemeralPkcs8Pem()
+        {
+            using RSA rsa = RSA.Create();
+            rsa.KeySize = 2048;
+            RSAParameters p = rsa.ExportParameters(true);
+
+            byte[] pkcs1 = EncodeDerSequence(
+                EncodeDerInteger(new byte[] { 0 }),
+                EncodeDerInteger(p.Modulus!),
+                EncodeDerInteger(p.Exponent!),
+                EncodeDerInteger(p.D!),
+                EncodeDerInteger(p.P!),
+                EncodeDerInteger(p.Q!),
+                EncodeDerInteger(p.DP!),
+                EncodeDerInteger(p.DQ!),
+                EncodeDerInteger(p.InverseQ!));
+
+            // AlgorithmIdentifier: SEQUENCE { OID 1.2.840.113549.1.1.1 (rsaEncryption), NULL }
+            byte[] rsaAlgorithmIdentifier = new byte[]
+            {
+                0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86,
+                0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
+            };
+
+            byte[] pkcs8 = EncodeDerSequence(
+                EncodeDerInteger(new byte[] { 0 }),
+                rsaAlgorithmIdentifier,
+                EncodeDerOctetString(pkcs1));
+
+            string base64 = Convert.ToBase64String(pkcs8, Base64FormattingOptions.InsertLineBreaks);
+            return "-----BEGIN " + "PRIVATE KEY-----\n" + base64.Replace("\r\n", "\n") + "\n-----END " + "PRIVATE KEY-----\n";
+        }
+
+        private static byte[] EncodeDerSequence(params byte[][] elements)
+        {
+            using var content = new MemoryStream();
+            foreach (byte[] element in elements)
+            {
+                content.Write(element, 0, element.Length);
+            }
+            return EncodeDerTag(0x30, content.ToArray());
+        }
+
+        private static byte[] EncodeDerOctetString(byte[] data) => EncodeDerTag(0x04, data);
+
+        private static byte[] EncodeDerInteger(byte[] unsignedBigEndian)
+        {
+            int offset = 0;
+            while (offset < unsignedBigEndian.Length - 1 && unsignedBigEndian[offset] == 0)
+            {
+                offset++;
+            }
+
+            int trimmedLength = unsignedBigEndian.Length - offset;
+            bool needsLeadingZero = (unsignedBigEndian[offset] & 0x80) != 0;
+            byte[] value = new byte[trimmedLength + (needsLeadingZero ? 1 : 0)];
+            Buffer.BlockCopy(unsignedBigEndian, offset, value, needsLeadingZero ? 1 : 0, trimmedLength);
+            return EncodeDerTag(0x02, value);
+        }
+
+        private static byte[] EncodeDerTag(byte tag, byte[] content)
+        {
+            using var ms = new MemoryStream();
+            ms.WriteByte(tag);
+            if (content.Length < 0x80)
+            {
+                ms.WriteByte((byte)content.Length);
+            }
+            else
+            {
+                int len = content.Length;
+                var lenBytes = new Stack<byte>();
+                while (len > 0)
+                {
+                    lenBytes.Push((byte)(len & 0xff));
+                    len >>= 8;
+                }
+                ms.WriteByte((byte)(0x80 | lenBytes.Count));
+                while (lenBytes.Count > 0)
+                {
+                    ms.WriteByte(lenBytes.Pop());
+                }
+            }
+            ms.Write(content, 0, content.Length);
+            return ms.ToArray();
+        }
 
         private Dictionary<string, string> CreateBaseProperties()
         {

@@ -44,6 +44,7 @@ using Google;
 using Google.Api.Gax;
 using Google.Apis.Auth.OAuth2;
 using Google.Apis.Bigquery.v2.Data;
+using Google.Apis.Json;
 using Google.Cloud.BigQuery.V2;
 
 namespace AdbcDrivers.BigQuery
@@ -183,6 +184,12 @@ namespace AdbcDrivers.BigQuery
                 TestStorageEndpoint = storageEndpoint;
             }
 
+            if (this.properties.TryGetValue(BigQueryParameters.AllowUnknownUniverseDomain, out string? sAllowUnknown) &&
+                bool.TryParse(sAllowUnknown, out bool allowUnknown))
+            {
+                AllowUnknownUniverseDomain = allowUnknown;
+            }
+
             if (this.properties.TryGetValue(BigQueryParameters.UniverseDomain, out string? universeDomain) &&
                 !string.IsNullOrEmpty(universeDomain))
             {
@@ -194,8 +201,7 @@ namespace AdbcDrivers.BigQuery
                 // Credentials are sent to hosts under the universe domain, so a spoofed domain would
                 // capture them. Unknown domains have to be allowed explicitly by a second parameter.
                 if (!BigQueryConstants.KnownUniverseDomains.Contains(universeDomain, StringComparer.OrdinalIgnoreCase) &&
-                    !(this.properties.TryGetValue(BigQueryParameters.AllowUnknownUniverseDomain, out string? sAllowUnknown) &&
-                      bool.TryParse(sAllowUnknown, out bool allowUnknown) && allowUnknown))
+                    !AllowUnknownUniverseDomain)
                 {
                     throw new ArgumentException($"The value '{universeDomain}' for parameter '{BigQueryParameters.UniverseDomain}' is not a known universe domain ({string.Join(", ", BigQueryConstants.KnownUniverseDomains)}). Set '{BigQueryParameters.AllowUnknownUniverseDomain}' to 'true' to use it anyway.");
                 }
@@ -258,6 +264,8 @@ namespace AdbcDrivers.BigQuery
         /// The universe domain explicitly configured by the caller, or null to use the default.
         /// </summary>
         internal string? UniverseDomain { get; private set; }
+
+        internal bool AllowUnknownUniverseDomain { get; private set; }
 
         internal string EffectiveUniverseDomain => UniverseDomain ?? BigQueryConstants.DefaultUniverseDomain;
 
@@ -624,7 +632,7 @@ namespace AdbcDrivers.BigQuery
                     if (!this.properties.TryGetValue(BigQueryParameters.JsonCredential, out json))
                         throw new ArgumentException($"The {BigQueryParameters.JsonCredential} parameter is not present");
 
-                    Credential = ApplyScopes(GoogleCredential.FromJson(json));
+                    Credential = ApplyScopes(CreateServiceAccountCredential(json));
                 }
                 else if (!string.IsNullOrEmpty(authenticationType) && authenticationType.Equals(BigQueryConstants.MockAuthenticationType, StringComparison.OrdinalIgnoreCase))
                 {
@@ -680,6 +688,95 @@ namespace AdbcDrivers.BigQuery
                         break;
                 }
             }, ClassName + "." + nameof(SetOption));
+        }
+
+        /// <summary>
+        /// Parses and validates a service account JSON credential before constructing a
+        /// <see cref="GoogleCredential"/>. Only <c>service_account</c> credentials are accepted,
+        /// preventing <c>external_account</c> or other credential types from accessing local files
+        /// or internal metadata endpoints.
+        /// </summary>
+        private GoogleCredential CreateServiceAccountCredential(string? json)
+        {
+            if (string.IsNullOrWhiteSpace(json))
+            {
+                throw new ArgumentException($"The {BigQueryParameters.JsonCredential} parameter cannot be null or empty.");
+            }
+
+            JsonCredentialParameters? parameters;
+            try
+            {
+                parameters = NewtonsoftJsonSerializer.Instance.Deserialize<JsonCredentialParameters>(json);
+            }
+            catch (Exception ex)
+            {
+                throw new ArgumentException($"The {BigQueryParameters.JsonCredential} parameter is not valid JSON.", ex);
+            }
+
+            if (parameters == null)
+            {
+                throw new ArgumentException($"The {BigQueryParameters.JsonCredential} parameter is not valid JSON.");
+            }
+
+            if (!string.Equals(parameters.Type, JsonCredentialParameters.ServiceAccountCredentialType, StringComparison.Ordinal))
+            {
+                throw new ArgumentException(
+                    $"Unsupported credential type in '{BigQueryParameters.JsonCredential}'. Only '{JsonCredentialParameters.ServiceAccountCredentialType}' credentials are supported for '{BigQueryConstants.ServiceAccountAuthenticationType}' authentication.");
+            }
+
+            ValidateServiceAccountTokenUri(parameters.TokenUri, EffectiveUniverseDomain, AllowUnknownUniverseDomain);
+
+            return GoogleCredential.FromJsonParameters(parameters);
+        }
+
+        internal static void ValidateServiceAccountTokenUri(
+            string? tokenUri,
+            string effectiveUniverseDomain,
+            bool allowUnknownUniverseDomain)
+        {
+            if (tokenUri == null || tokenUri.Length == 0)
+            {
+                return;
+            }
+
+            if (string.IsNullOrWhiteSpace(tokenUri) ||
+                !Uri.TryCreate(tokenUri, UriKind.Absolute, out Uri? uri) ||
+                !string.Equals(uri.Scheme, Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+                !string.IsNullOrEmpty(uri.UserInfo) ||
+                !string.IsNullOrEmpty(uri.Query) ||
+                !string.IsNullOrEmpty(uri.Fragment))
+            {
+                throw new ArgumentException(
+                    $"The 'token_uri' in '{BigQueryParameters.JsonCredential}' must be a valid HTTPS URL.");
+            }
+
+            if (allowUnknownUniverseDomain)
+            {
+                return;
+            }
+
+            if (!uri.IsDefaultPort)
+            {
+                throw new ArgumentException(
+                    $"The 'token_uri' in '{BigQueryParameters.JsonCredential}' is not an expected Google OAuth2 token endpoint for universe domain '{effectiveUniverseDomain}'.");
+            }
+
+            string expectedOAuthHost = $"oauth2.{effectiveUniverseDomain}";
+            bool isExpectedUniverseTokenEndpoint =
+                string.Equals(uri.Host, expectedOAuthHost, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(uri.AbsolutePath, "/token", StringComparison.Ordinal);
+
+            bool isDefaultLegacyTokenEndpoint =
+                string.Equals(effectiveUniverseDomain, BigQueryConstants.DefaultUniverseDomain, StringComparison.OrdinalIgnoreCase) &&
+                Uri.TryCreate(BigQueryConstants.TokenEndpoint, UriKind.Absolute, out Uri? legacyUri) &&
+                string.Equals(uri.Host, legacyUri.Host, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(uri.AbsolutePath, legacyUri.AbsolutePath, StringComparison.Ordinal);
+
+            if (!isExpectedUniverseTokenEndpoint && !isDefaultLegacyTokenEndpoint)
+            {
+                throw new ArgumentException(
+                    $"The 'token_uri' in '{BigQueryParameters.JsonCredential}' is not an expected Google OAuth2 token endpoint for universe domain '{effectiveUniverseDomain}'.");
+            }
         }
 
         /// <summary>
