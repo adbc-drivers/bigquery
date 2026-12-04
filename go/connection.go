@@ -403,7 +403,14 @@ func (c *connectionImpl) GetCurrentDbSchema(ctx context.Context) (string, error)
 
 // SetCurrentCatalog implements driverbase.CurrentNamespacer.
 func (c *connectionImpl) SetCurrentCatalog(ctx context.Context, value string) error {
-	// TODO: is this really possible? we may have to recreate client
+	if value == "" || strings.TrimSpace(value) != value || value == bigquery.DetectProjectID {
+		return adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  fmt.Sprintf("[bq] invalid catalog name %q", value),
+		}
+	}
+	// Update the default data catalog without recreating c.client so the
+	// connection preserves its original job/billing project and active handles.
 	c.catalog = value
 	return nil
 }
@@ -998,6 +1005,7 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 	}
 
 	c.client = client
+	c.catalog = client.Project()
 	return nil
 }
 

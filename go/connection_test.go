@@ -258,3 +258,67 @@ func TestSkipOptionsRoundTripAndValidate(t *testing.T) {
 		}
 	}
 }
+
+func TestSetCurrentCatalog(t *testing.T) {
+	ctx := context.Background()
+
+	c := &connectionImpl{
+		Logger:          quietLogger(),
+		authType:        OptionValueAuthTypeAnonymous,
+		catalog:         "project-A",
+		endpoint:        "http://127.0.0.1:1",
+		storageEndpoint: "127.0.0.1:1",
+	}
+	require.NoError(t, c.newClient(ctx))
+	defer func() { require.NoError(t, c.Close(ctx)) }()
+	origClient := c.client
+
+	for _, invalid := range []string{"", "   ", "\t\n", " project-B", "project-B\n", bigquery.DetectProjectID} {
+		requireStatus(t, c.SetCurrentCatalog(ctx, invalid), adbc.StatusInvalidArgument)
+		got, err := c.GetCurrentCatalog(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "project-A", got)
+	}
+
+	require.NoError(t, c.SetCurrentCatalog(ctx, "project-B"))
+	require.Same(t, origClient, c.client)
+	require.Equal(t, "project-A", c.client.Project())
+
+	got, err := c.GetCurrentCatalog(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "project-B", got)
+
+	stmt, err := c.NewStatement(ctx)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, stmt.Close(ctx)) }()
+	defaultProject, err := stmt.(adbc.GetSetOptionsWithContext).GetOption(ctx, OptionQueryDefaultProjectID)
+	require.NoError(t, err)
+	require.Equal(t, "project-B", defaultProject)
+}
+
+func TestNewClient_ResolvesDetectProjectID(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "detected-project")
+
+	c := &connectionImpl{
+		Logger:          quietLogger(),
+		authType:        OptionValueAuthTypeAnonymous,
+		catalog:         bigquery.DetectProjectID,
+		endpoint:        "http://127.0.0.1:1",
+		storageEndpoint: "127.0.0.1:1",
+	}
+	require.NoError(t, c.newClient(ctx))
+	defer func() { require.NoError(t, c.Close(ctx)) }()
+
+	gotCatalog, err := c.GetCurrentCatalog(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "detected-project", gotCatalog)
+	require.Equal(t, "detected-project", c.client.Project())
+
+	stmt, err := c.NewStatement(ctx)
+	require.NoError(t, err)
+	defer func() { require.NoError(t, stmt.Close(ctx)) }()
+	defaultProject, err := stmt.(adbc.GetSetOptionsWithContext).GetOption(ctx, OptionQueryDefaultProjectID)
+	require.NoError(t, err)
+	require.Equal(t, "detected-project", defaultProject)
+}

@@ -15,6 +15,7 @@
 package bigquery
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -67,6 +68,7 @@ type bigqueryBulkIngestImpl struct {
 	statement   *statement
 
 	tmpdir string
+	table  *bigquery.Table
 }
 
 var _ driverbase.BulkIngestImpl = (*bigqueryBulkIngestImpl)(nil)
@@ -74,10 +76,15 @@ var _ driverbase.BulkIngestFileImpl = (*bigqueryBulkIngestImpl)(nil)
 var _ driverbase.BulkIngestInitFinalizeImpl = (*bigqueryBulkIngestImpl)(nil)
 
 func (bi *bigqueryBulkIngestImpl) Init(ctx context.Context) error {
+	table, err := resolveIngestTable(bi.client, &bi.options, bi.queryConfig)
+	if err != nil {
+		return err
+	}
 	tmpdir, err := os.MkdirTemp("", fmt.Sprintf("bq-bulk-%s", bi.options.TableName))
 	if err != nil {
 		return errToAdbcErr(adbc.StatusIO, err, "create temporary directory for bulk ingest")
 	}
+	bi.table = table
 	bi.tmpdir = tmpdir
 	return nil
 }
@@ -103,16 +110,7 @@ func (bi *bigqueryBulkIngestImpl) Copy(ctx context.Context, chunk driverbase.Bul
 	}
 	source.SourceFormat = bigquery.Parquet
 
-	var dataset *bigquery.Dataset
-	if bi.options.CatalogName != "" && bi.options.SchemaName != "" {
-		dataset = bi.client.DatasetInProject(bi.options.CatalogName, bi.options.SchemaName)
-	} else if bi.options.SchemaName != "" {
-		// bulk ingest base will check if the catalog but not the schema is set
-		dataset = bi.client.Dataset(bi.options.SchemaName)
-	} else {
-		dataset = bi.client.Dataset(bi.queryConfig.DefaultDatasetID)
-	}
-	loader := dataset.Table(bi.options.TableName).LoaderFrom(source)
+	loader := bi.table.LoaderFrom(source)
 	// TODO(lidavidm): we could skip the explicit create table; but does
 	// that give us enough control over the schema? Also, we would have to
 	// buffer all the data into one file or buffer all the data into cloud
@@ -161,7 +159,7 @@ func (bi *bigqueryBulkIngestImpl) CreateSink(ctx context.Context, options *drive
 func (bi *bigqueryBulkIngestImpl) CreateTable(ctx context.Context, schema *arrow.Schema, ifTableExists driverbase.BulkIngestTableExistsBehavior, ifTableMissing driverbase.BulkIngestTableMissingBehavior) error {
 	bi.logger.Debug("creating table", "table", bi.options.TableName)
 
-	if err := createTableWithAPI(ctx, bi.client, bi.queryConfig, &bi.options, schema, ifTableExists, ifTableMissing); err != nil {
+	if err := createTableWithAPI(ctx, bi.table, schema, ifTableExists, ifTableMissing); err != nil {
 		bi.logger.Debug("failed to create table", "table", bi.options.TableName, "error", err)
 		return err
 	}
@@ -280,27 +278,35 @@ func arrowSchemaToBigQuerySchema(schema *arrow.Schema) (bigquery.Schema, error) 
 	return bqSchema, nil
 }
 
+// resolveIngestTable resolves the target BigQuery table for bulk ingestion:
+//   - catalog: options.CatalogName -> queryConfig.DefaultProjectID -> client.Project()
+//   - schema:  options.SchemaName  -> queryConfig.DefaultDatasetID
+//
+// driverbase.BulkIngestManager.Init rejects specifying CatalogName without SchemaName.
+func resolveIngestTable(
+	client *bigquery.Client,
+	options *driverbase.BulkIngestOptions,
+	queryConfig bigquery.QueryConfig,
+) (*bigquery.Table, error) {
+	catalog := cmp.Or(options.CatalogName, queryConfig.DefaultProjectID, client.Project())
+	schema := cmp.Or(options.SchemaName, queryConfig.DefaultDatasetID)
+	if schema == "" {
+		return nil, adbc.Error{
+			Code: adbc.StatusInvalidState,
+			Msg:  fmt.Sprintf("[bq] must set %s or %s to ingest data", adbc.OptionValueIngestTargetDBSchema, OptionQueryDefaultDatasetID),
+		}
+	}
+	return client.DatasetInProject(catalog, schema).Table(options.TableName), nil
+}
+
 // createTableWithAPI creates or drops a table using the BigQuery Client API.
 func createTableWithAPI(
 	ctx context.Context,
-	client *bigquery.Client,
-	queryConfig bigquery.QueryConfig,
-	options *driverbase.BulkIngestOptions,
+	table *bigquery.Table,
 	schema *arrow.Schema,
 	ifTableExists driverbase.BulkIngestTableExistsBehavior,
 	ifTableMissing driverbase.BulkIngestTableMissingBehavior,
 ) error {
-	// Get table reference
-	var dataset *bigquery.Dataset
-	if options.CatalogName != "" && options.SchemaName != "" {
-		dataset = client.DatasetInProject(options.CatalogName, options.SchemaName)
-	} else if options.SchemaName != "" {
-		dataset = client.Dataset(options.SchemaName)
-	} else {
-		dataset = client.Dataset(queryConfig.DefaultDatasetID)
-	}
-	table := dataset.Table(options.TableName)
-
 	_, err := table.Metadata(ctx)
 	tableExists := err == nil
 
@@ -310,7 +316,7 @@ func createTableWithAPI(
 		case driverbase.BulkIngestTableExistsError:
 			return adbc.Error{
 				Code: adbc.StatusAlreadyExists,
-				Msg:  fmt.Sprintf("[bigquery] table %s already exists", options.TableName),
+				Msg:  fmt.Sprintf("[bigquery] table %s already exists", table.TableID),
 			}
 		case driverbase.BulkIngestTableExistsIgnore:
 			skipCreate = true
@@ -327,7 +333,7 @@ func createTableWithAPI(
 		if !tableExists {
 			return adbc.Error{
 				Code: adbc.StatusNotFound,
-				Msg:  fmt.Sprintf("[bigquery] Not found: Table %s", options.TableName),
+				Msg:  fmt.Sprintf("[bigquery] Not found: Table %s", table.TableID),
 			}
 		}
 	case driverbase.BulkIngestTableMissingCreate:
