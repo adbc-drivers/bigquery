@@ -698,27 +698,132 @@ namespace AdbcDrivers.BigQuery
             }, ClassName + "." + nameof(SetCredential));
         }
 
+        private static readonly HashSet<string> s_immutableConnectionOptions = new HashSet<string>(StringComparer.Ordinal)
+        {
+            BigQueryParameters.AllowLargeResults,
+            BigQueryParameters.AllowUnknownUniverseDomain,
+            BigQueryParameters.AudienceUri,
+            BigQueryParameters.AuthenticationType,
+            BigQueryParameters.BillingProjectId,
+            BigQueryParameters.CatalogName,
+            BigQueryParameters.ClientId,
+            BigQueryParameters.ClientSecret,
+            BigQueryParameters.ClientTimeout,
+            BigQueryParameters.CreateLargeResultsDataset,
+            BigQueryParameters.CustomUserAgent,
+            BigQueryParameters.DefaultClientLocation,
+            BigQueryParameters.EvaluationKind,
+            BigQueryParameters.GetQueryResultsOptionsTimeout,
+            BigQueryParameters.IncludeConstraintsWithGetObjects,
+            BigQueryParameters.IncludePublicProjectId,
+            BigQueryParameters.IngestFormat,
+            BigQueryParameters.IngestGrpcCompression,
+            BigQueryParameters.IngestMaxInFlightBatches,
+            BigQueryParameters.IsMetadataCommand,
+            BigQueryParameters.JsonCredential,
+            BigQueryParameters.LargeDecimalsAsString,
+            BigQueryParameters.LargeResultsDataset,
+            BigQueryParameters.LargeResultsDestinationTable,
+            BigQueryParameters.MaxFetchConcurrency,
+            BigQueryParameters.MaximumRetryAttempts,
+            BigQueryParameters.ProjectId,
+            BigQueryParameters.ProxyHost,
+            BigQueryParameters.ProxyPassword,
+            BigQueryParameters.ProxyPort,
+            BigQueryParameters.ProxyProtocol,
+            BigQueryParameters.ProxyUser,
+            BigQueryParameters.RefreshToken,
+            BigQueryParameters.RetryDelayMs,
+            BigQueryParameters.SchemaName,
+            BigQueryParameters.Scopes,
+            BigQueryParameters.ServiceAccountImpersonationEmail,
+            BigQueryParameters.StatementIndex,
+            BigQueryParameters.StatementType,
+            BigQueryParameters.TableName,
+            BigQueryParameters.TestRestEndpoint,
+            BigQueryParameters.TestStorageEndpoint,
+            BigQueryParameters.UniverseDomain,
+            BigQueryParameters.UseJobCreationMode,
+            BigQueryParameters.UseLastStatement,
+            BigQueryParameters.UseLegacySQL,
+            ListenersOptions.Exporter,
+            ListenersOptions.AdbcFile.Location,
+            ListenersOptions.AdbcFile.MaxTraceFileSizeKb,
+            ListenersOptions.AdbcFile.MaxTraceFiles,
+        };
+
         public override void SetOption(string key, string value)
         {
+            if (key == null)
+            {
+                throw new ArgumentNullException(nameof(key));
+            }
+
             this.TraceActivity(activity =>
             {
-                this.properties[key] = value;
-
                 switch (key)
                 {
                     case BigQueryParameters.AccessToken:
+                        if (!this.properties.TryGetValue(BigQueryParameters.AuthenticationType, out string? authType) ||
+                            (!authType.Equals(BigQueryConstants.EntraIdAuthenticationType, StringComparison.OrdinalIgnoreCase) &&
+                             !authType.Equals(BigQueryConstants.MockAuthenticationType, StringComparison.OrdinalIgnoreCase)))
+                        {
+                            throw new AdbcException(
+                                $"Option '{key}' is only supported for '{BigQueryConstants.EntraIdAuthenticationType}' authentication.",
+                                AdbcStatusCode.InvalidState);
+                        }
+
                         // Don't log the access token value, but do log that it was set
                         activity?.AddTag(key + ".set", "***");
-                        UpdateClientToken();
+                        bool hadPreviousToken = this.properties.TryGetValue(key, out string? previousToken);
+                        this.properties[key] = value;
+                        try
+                        {
+                            UpdateClientToken();
+                        }
+                        catch
+                        {
+                            if (hadPreviousToken)
+                            {
+                                this.properties[key] = previousToken!;
+                            }
+                            else
+                            {
+                                this.properties.Remove(key);
+                            }
+                            throw;
+                        }
                         break;
                     case AdbcOptions.Telemetry.TraceParent:
                         activity?.AddTag(key + ".set", value);
+                        this.properties[key] = value;
                         SetTraceParent(string.IsNullOrWhiteSpace(value) ? null : value);
                         break;
-                    default:
-                        // TODO: Validate other options as they are set and throw if they are invalid
-                        // (for example, if the user tries to set a non-integer value for ClientTimeout)
+                    case AdbcOptions.Connection.Autocommit:
+                        bool autoCommit;
+                        try
+                        {
+                            autoCommit = AdbcOptions.GetEnabled(value);
+                        }
+                        catch (NotSupportedException ex)
+                        {
+                            throw new AdbcException(
+                                $"Unsupported value '{value}' for option '{key}'.",
+                                AdbcStatusCode.InvalidArgument,
+                                ex);
+                        }
+                        activity?.AddTag(key + ".set", autoCommit);
+                        AutoCommit = autoCommit;
                         break;
+                    default:
+                        if (s_immutableConnectionOptions.Contains(key))
+                        {
+                            throw new AdbcException(
+                                $"Option '{key}' cannot be set after the connection is created. Pass it to {nameof(BigQueryDriver)}.{nameof(BigQueryDriver.Open)} or {nameof(BigQueryDatabase)}.{nameof(BigQueryDatabase.Connect)}.",
+                                AdbcStatusCode.InvalidState);
+                        }
+                        throw AdbcException.NotImplemented(
+                            $"Option '{key}' is not supported by {nameof(BigQueryConnection)}.{nameof(SetOption)}.");
                 }
             }, ClassName + "." + nameof(SetOption));
         }
