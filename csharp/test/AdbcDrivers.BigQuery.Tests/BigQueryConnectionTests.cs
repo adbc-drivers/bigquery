@@ -16,10 +16,14 @@
 
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
+using Apache.Arrow.Adbc;
+using Apache.Arrow.Adbc.Telemetry.Traces.Listeners;
+using Apache.Arrow.Adbc.Tracing;
 using Google.Apis.Auth.OAuth2;
 using Xunit;
 
@@ -815,6 +819,132 @@ namespace AdbcDrivers.BigQuery.Tests
             {
                 Assert.Equal(tokenUri, saCredential.TokenServerUrl);
             }
+        }
+
+        #endregion
+
+        #region Disposal & Resource Lifecycle Tests
+
+        [Fact]
+        public void Dispose_DisposesBaseActivitySourceAndIsIdempotent()
+        {
+            var connection = new BigQueryConnection(CreateBaseProperties());
+            ActivitySource source = ((IActivityTracer)connection).Trace.ActivitySource;
+
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = s => ReferenceEquals(s, source),
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            };
+            ActivitySource.AddActivityListener(listener);
+
+            Assert.True(source.HasListeners());
+
+            connection.Dispose();
+            Assert.False(source.HasListeners());
+
+            // Second Dispose call must be a safe no-op.
+            connection.Dispose();
+            Assert.False(source.HasListeners());
+        }
+
+        [Theory]
+        [InlineData(BigQueryParameters.MaximumRetryAttempts, "abc")]
+        [InlineData(BigQueryParameters.ProxyPort, "not-a-port")]
+        [InlineData(BigQueryParameters.UniverseDomain, "untrusted.example.com")]
+        public void Constructor_WhenValidationFails_DisposesBaseActivitySourceAndSkipsFileListener(string paramKey, string invalidValue)
+        {
+            string traceDir = Path.Combine(Path.GetTempPath(), "adbc-bq-dispose-test-" + Guid.NewGuid().ToString("N"));
+            var properties = CreateBaseProperties();
+            if (paramKey == BigQueryParameters.ProxyPort)
+            {
+                properties[BigQueryParameters.ProxyHost] = "proxy.example.com";
+            }
+            properties[paramKey] = invalidValue;
+            properties[ListenersOptions.Exporter] = ListenersOptions.Exporters.AdbcFile;
+            properties[ListenersOptions.AdbcFile.Location] = traceDir;
+
+            int testThreadId = Environment.CurrentManagedThreadId;
+            bool capturing = false;
+            var capturedSources = new List<ActivitySource>();
+
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = s =>
+                {
+                    if (capturing &&
+                        Environment.CurrentManagedThreadId == testThreadId &&
+                        s.Name == BigQueryUtils.BigQueryAssemblyName)
+                    {
+                        capturedSources.Add(s);
+                        return true;
+                    }
+                    return false;
+                },
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            };
+            ActivitySource.AddActivityListener(listener);
+
+            try
+            {
+                capturing = true;
+                Assert.Throws<ArgumentException>(() => new BigQueryConnection(properties));
+            }
+            finally
+            {
+                capturing = false;
+            }
+
+            ActivitySource source = Assert.Single(capturedSources);
+            Assert.False(source.HasListeners());
+            Assert.False(Directory.Exists(traceDir));
+        }
+
+        [Fact]
+        public void DatabaseConnect_WhenOpenFails_DisposesConnectionAndActivitySource()
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = "invalid-auth-type",
+                [BigQueryParameters.ProjectId] = "test-project",
+            };
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(properties);
+
+            int testThreadId = Environment.CurrentManagedThreadId;
+            bool capturing = false;
+            var capturedSources = new List<ActivitySource>();
+
+            using var listener = new ActivityListener
+            {
+                ShouldListenTo = s =>
+                {
+                    if (capturing &&
+                        Environment.CurrentManagedThreadId == testThreadId &&
+                        s.Name == BigQueryUtils.BigQueryAssemblyName)
+                    {
+                        capturedSources.Add(s);
+                        return true;
+                    }
+                    return false;
+                },
+                Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllData,
+            };
+            ActivitySource.AddActivityListener(listener);
+
+            try
+            {
+                capturing = true;
+                Assert.Throws<ArgumentException>(() => database.Connect(null));
+            }
+            finally
+            {
+                capturing = false;
+            }
+
+            ActivitySource source = Assert.Single(capturedSources);
+            Assert.False(source.HasListeners());
         }
 
         #endregion

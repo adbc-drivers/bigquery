@@ -59,6 +59,7 @@ namespace AdbcDrivers.BigQuery
         private readonly ProxyConfiguration? _proxyConfiguration;
         private readonly object _clientTimeoutLock = new object();
         private string? _sessionId;
+        private bool _disposed;
         const string ClassName = nameof(BigQueryConnection);
         const string infoDriverName = "ADBC BigQuery Driver";
         const string infoVendorName = "BigQuery";
@@ -86,127 +87,136 @@ namespace AdbcDrivers.BigQuery
 
         public BigQueryConnection(IReadOnlyDictionary<string, string> properties) : base(properties)
         {
-            if (properties == null)
+            try
             {
-                this.properties = new Dictionary<string, string>();
-            }
-            else
-            {
-                this.properties = properties.ToDictionary(k => k.Key, v => v.Value);
-            }
-
-            TryInitTracerProvider(out _fileActivityListener);
-
-            _proxyConfiguration = ProxyManager.CreateProxyConfiguration(this.properties);
-            this.httpClient = ProxyManager.CreateHttpClient(_proxyConfiguration);
-
-            this.properties.TryGetValue(BigQueryParameters.CustomUserAgent, out string? customUserAgent);
-            DriverUserAgent = BigQueryUtils.GetDriverUserAgent(customUserAgent);
-            if (!this.httpClient.DefaultRequestHeaders.UserAgent.TryParseAdd(DriverUserAgent))
-            {
-                this.httpClient.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", DriverUserAgent);
-            }
-
-            if (this.properties.TryGetValue(AdbcOptions.Telemetry.TraceParent, out string? traceParent) &&
-                !string.IsNullOrWhiteSpace(traceParent))
-            {
-                this.SetTraceParent(traceParent);
-            }
-
-            if (this.properties.TryGetValue(BigQueryParameters.LargeDecimalsAsString, out string? sLargeDecimalsAsString) &&
-                bool.TryParse(sLargeDecimalsAsString, out bool largeDecimalsAsString))
-            {
-                this.properties[BigQueryParameters.LargeDecimalsAsString] = largeDecimalsAsString.ToString();
-            }
-            else if (sLargeDecimalsAsString != null)
-            {
-                throw new ArgumentException($"The value '{sLargeDecimalsAsString}' for parameter '{BigQueryParameters.LargeDecimalsAsString}' is not a valid boolean.");
-            }
-            else
-            {
-                this.properties[BigQueryParameters.LargeDecimalsAsString] = BigQueryConstants.TreatLargeDecimalAsString;
-            }
-
-            if (this.properties.TryGetValue(BigQueryParameters.MaximumRetryAttempts, out string? sRetryAttempts) &&
-                int.TryParse(sRetryAttempts, out int retries) && retries >= 0)
-            {
-                MaxRetryAttempts = retries;
-            }
-            else if (sRetryAttempts != null)
-            {
-                throw new ArgumentException($"The value '{sRetryAttempts}' for parameter '{BigQueryParameters.MaximumRetryAttempts}' is not a valid non-negative integer.");
-            }
-
-            if (this.properties.TryGetValue(BigQueryParameters.RetryDelayMs, out string? sRetryDelay) &&
-                int.TryParse(sRetryDelay, out int delay) && delay >= 0)
-            {
-                RetryDelayMs = delay;
-            }
-            else if (sRetryDelay != null)
-            {
-                throw new ArgumentException($"The value '{sRetryDelay}' for parameter '{BigQueryParameters.RetryDelayMs}' is not a valid non-negative integer.");
-            }
-
-            if (this.properties.TryGetValue(BigQueryParameters.DefaultClientLocation, out string? location) &&
-                !string.IsNullOrEmpty(location) &&
-                BigQueryConstants.ValidLocations.Any(l => l.Equals(location, StringComparison.OrdinalIgnoreCase)))
-            {
-                DefaultClientLocation = location;
-            }
-            else if (location != null)
-            {
-                throw new ArgumentException($"The value '{location}' for parameter '{BigQueryParameters.DefaultClientLocation}' is not a valid BigQuery location.");
-            }
-
-            if (this.properties.TryGetValue(BigQueryParameters.GetQueryResultsOptionsTimeout, out string? sQueryResultsTimeout) &&
-                int.TryParse(sQueryResultsTimeout, out int parsedQueryResultsTimeout) && parsedQueryResultsTimeout > 0)
-            {
-                QueryResultsTimeout = TimeSpan.FromSeconds(parsedQueryResultsTimeout);
-            }
-            else if (sQueryResultsTimeout != null)
-            {
-                throw new ArgumentException($"The value '{sQueryResultsTimeout}' for parameter '{BigQueryParameters.GetQueryResultsOptionsTimeout}' is not a valid positive integer.");
-            }
-
-            if (this.properties.TryGetValue(BigQueryParameters.ClientTimeout, out string? sClientTimeout) &&
-                int.TryParse(sClientTimeout, out int parsedClientTimeout) && parsedClientTimeout > 0)
-            {
-                ClientTimeout = TimeSpan.FromSeconds(parsedClientTimeout);
-            }
-            else if (sClientTimeout != null)
-            {
-                throw new ArgumentException($"The value '{sClientTimeout}' for parameter '{BigQueryParameters.ClientTimeout}' is not a valid positive integer.");
-            }
-
-            if (this.properties.TryGetValue(BigQueryParameters.TestStorageEndpoint, out string? storageEndpoint) &&
-                !string.IsNullOrEmpty(storageEndpoint))
-            {
-                TestStorageEndpoint = storageEndpoint;
-            }
-
-            if (this.properties.TryGetValue(BigQueryParameters.AllowUnknownUniverseDomain, out string? sAllowUnknown) &&
-                bool.TryParse(sAllowUnknown, out bool allowUnknown))
-            {
-                AllowUnknownUniverseDomain = allowUnknown;
-            }
-
-            if (this.properties.TryGetValue(BigQueryParameters.UniverseDomain, out string? universeDomain) &&
-                !string.IsNullOrEmpty(universeDomain))
-            {
-                if (!UniverseDomainPattern.IsMatch(universeDomain))
+                if (properties == null)
                 {
-                    throw new ArgumentException($"The value '{universeDomain}' for parameter '{BigQueryParameters.UniverseDomain}' is not a valid domain name, such as 'googleapis.com' or 's3nsapis.fr'.");
+                    this.properties = new Dictionary<string, string>();
+                }
+                else
+                {
+                    this.properties = properties.ToDictionary(k => k.Key, v => v.Value);
                 }
 
-                // Credentials are sent to hosts under the universe domain, so a spoofed domain would
-                // capture them. Unknown domains have to be allowed explicitly by a second parameter.
-                if (!BigQueryConstants.KnownUniverseDomains.Contains(universeDomain, StringComparer.OrdinalIgnoreCase) &&
-                    !AllowUnknownUniverseDomain)
+                if (this.properties.TryGetValue(BigQueryParameters.LargeDecimalsAsString, out string? sLargeDecimalsAsString) &&
+                    bool.TryParse(sLargeDecimalsAsString, out bool largeDecimalsAsString))
                 {
-                    throw new ArgumentException($"The value '{universeDomain}' for parameter '{BigQueryParameters.UniverseDomain}' is not a known universe domain ({string.Join(", ", BigQueryConstants.KnownUniverseDomains)}). Set '{BigQueryParameters.AllowUnknownUniverseDomain}' to 'true' to use it anyway.");
+                    this.properties[BigQueryParameters.LargeDecimalsAsString] = largeDecimalsAsString.ToString();
+                }
+                else if (sLargeDecimalsAsString != null)
+                {
+                    throw new ArgumentException($"The value '{sLargeDecimalsAsString}' for parameter '{BigQueryParameters.LargeDecimalsAsString}' is not a valid boolean.");
+                }
+                else
+                {
+                    this.properties[BigQueryParameters.LargeDecimalsAsString] = BigQueryConstants.TreatLargeDecimalAsString;
                 }
 
-                UniverseDomain = universeDomain;
+                if (this.properties.TryGetValue(BigQueryParameters.MaximumRetryAttempts, out string? sRetryAttempts) &&
+                    int.TryParse(sRetryAttempts, out int retries) && retries >= 0)
+                {
+                    MaxRetryAttempts = retries;
+                }
+                else if (sRetryAttempts != null)
+                {
+                    throw new ArgumentException($"The value '{sRetryAttempts}' for parameter '{BigQueryParameters.MaximumRetryAttempts}' is not a valid non-negative integer.");
+                }
+
+                if (this.properties.TryGetValue(BigQueryParameters.RetryDelayMs, out string? sRetryDelay) &&
+                    int.TryParse(sRetryDelay, out int delay) && delay >= 0)
+                {
+                    RetryDelayMs = delay;
+                }
+                else if (sRetryDelay != null)
+                {
+                    throw new ArgumentException($"The value '{sRetryDelay}' for parameter '{BigQueryParameters.RetryDelayMs}' is not a valid non-negative integer.");
+                }
+
+                if (this.properties.TryGetValue(BigQueryParameters.DefaultClientLocation, out string? location) &&
+                    !string.IsNullOrEmpty(location) &&
+                    BigQueryConstants.ValidLocations.Any(l => l.Equals(location, StringComparison.OrdinalIgnoreCase)))
+                {
+                    DefaultClientLocation = location;
+                }
+                else if (location != null)
+                {
+                    throw new ArgumentException($"The value '{location}' for parameter '{BigQueryParameters.DefaultClientLocation}' is not a valid BigQuery location.");
+                }
+
+                if (this.properties.TryGetValue(BigQueryParameters.GetQueryResultsOptionsTimeout, out string? sQueryResultsTimeout) &&
+                    int.TryParse(sQueryResultsTimeout, out int parsedQueryResultsTimeout) && parsedQueryResultsTimeout > 0)
+                {
+                    QueryResultsTimeout = TimeSpan.FromSeconds(parsedQueryResultsTimeout);
+                }
+                else if (sQueryResultsTimeout != null)
+                {
+                    throw new ArgumentException($"The value '{sQueryResultsTimeout}' for parameter '{BigQueryParameters.GetQueryResultsOptionsTimeout}' is not a valid positive integer.");
+                }
+
+                if (this.properties.TryGetValue(BigQueryParameters.ClientTimeout, out string? sClientTimeout) &&
+                    int.TryParse(sClientTimeout, out int parsedClientTimeout) && parsedClientTimeout > 0)
+                {
+                    ClientTimeout = TimeSpan.FromSeconds(parsedClientTimeout);
+                }
+                else if (sClientTimeout != null)
+                {
+                    throw new ArgumentException($"The value '{sClientTimeout}' for parameter '{BigQueryParameters.ClientTimeout}' is not a valid positive integer.");
+                }
+
+                if (this.properties.TryGetValue(BigQueryParameters.TestStorageEndpoint, out string? storageEndpoint) &&
+                    !string.IsNullOrEmpty(storageEndpoint))
+                {
+                    TestStorageEndpoint = storageEndpoint;
+                }
+
+                if (this.properties.TryGetValue(BigQueryParameters.AllowUnknownUniverseDomain, out string? sAllowUnknown) &&
+                    bool.TryParse(sAllowUnknown, out bool allowUnknown))
+                {
+                    AllowUnknownUniverseDomain = allowUnknown;
+                }
+
+                if (this.properties.TryGetValue(BigQueryParameters.UniverseDomain, out string? universeDomain) &&
+                    !string.IsNullOrEmpty(universeDomain))
+                {
+                    if (!UniverseDomainPattern.IsMatch(universeDomain))
+                    {
+                        throw new ArgumentException($"The value '{universeDomain}' for parameter '{BigQueryParameters.UniverseDomain}' is not a valid domain name, such as 'googleapis.com' or 's3nsapis.fr'.");
+                    }
+
+                    // Credentials are sent to hosts under the universe domain, so a spoofed domain would
+                    // capture them. Unknown domains have to be allowed explicitly by a second parameter.
+                    if (!BigQueryConstants.KnownUniverseDomains.Contains(universeDomain, StringComparer.OrdinalIgnoreCase) &&
+                        !AllowUnknownUniverseDomain)
+                    {
+                        throw new ArgumentException($"The value '{universeDomain}' for parameter '{BigQueryParameters.UniverseDomain}' is not a known universe domain ({string.Join(", ", BigQueryConstants.KnownUniverseDomains)}). Set '{BigQueryParameters.AllowUnknownUniverseDomain}' to 'true' to use it anyway.");
+                    }
+
+                    UniverseDomain = universeDomain;
+                }
+
+                _proxyConfiguration = ProxyManager.CreateProxyConfiguration(this.properties);
+
+                TryInitTracerProvider(out _fileActivityListener);
+
+                this.httpClient = ProxyManager.CreateHttpClient(_proxyConfiguration);
+
+                this.properties.TryGetValue(BigQueryParameters.CustomUserAgent, out string? customUserAgent);
+                DriverUserAgent = BigQueryUtils.GetDriverUserAgent(customUserAgent);
+                if (!this.httpClient.DefaultRequestHeaders.UserAgent.TryParseAdd(DriverUserAgent))
+                {
+                    this.httpClient.DefaultRequestHeaders.TryAddWithoutValidation("User-Agent", DriverUserAgent);
+                }
+
+                if (this.properties.TryGetValue(AdbcOptions.Telemetry.TraceParent, out string? traceParent) &&
+                    !string.IsNullOrWhiteSpace(traceParent))
+                {
+                    this.SetTraceParent(traceParent);
+                }
+            }
+            catch
+            {
+                Dispose();
+                throw;
             }
         }
 
@@ -2179,25 +2189,54 @@ namespace AdbcDrivers.BigQuery
             return options;
         }
 
-        public override void Dispose()
+        protected override void Dispose(bool disposing)
         {
-            if (_sessionId != null)
+            if (_disposed)
+            {
+                return;
+            }
+
+            _disposed = true;
+
+            if (disposing)
             {
                 try
                 {
-                    ExecuteSessionCommand($"CALL BQ.ABORT_SESSION('{_sessionId}')");
-                }
-                catch
-                {
-                    // Best-effort session cleanup during disposal
-                }
-                _sessionId = null;
-            }
+                    if (_sessionId != null)
+                    {
+                        try
+                        {
+                            ExecuteSessionCommand($"CALL BQ.ABORT_SESSION('{_sessionId}')");
+                        }
+                        catch
+                        {
+                            // Best-effort session cleanup during disposal
+                        }
+                        _sessionId = null;
+                    }
 
-            Client?.Dispose();
-            Client = null;
-            this.httpClient?.Dispose();
-            this._fileActivityListener?.Dispose();
+                    Client?.Dispose();
+                    Client = null;
+                }
+                finally
+                {
+                    try
+                    {
+                        this.httpClient?.Dispose();
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            this._fileActivityListener?.Dispose();
+                        }
+                        finally
+                        {
+                            base.Dispose(disposing);
+                        }
+                    }
+                }
+            }
         }
 
         /// <summary>
