@@ -619,7 +619,14 @@ func arrowDataTypeToTypeKind(field arrow.Field) (bigquery.StandardSQLDataType, e
 			TypeKind: "BIGNUMERIC",
 		}, nil
 	case arrow.LIST, arrow.LARGE_LIST, arrow.FIXED_SIZE_LIST, arrow.LIST_VIEW, arrow.LARGE_LIST_VIEW:
-		elemField := field.Type.(*arrow.ListType).ElemField()
+		listType, ok := field.Type.(arrow.ListLikeType)
+		if !ok {
+			return bigquery.StandardSQLDataType{}, adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] unexpected list parameter type %s", field.Type),
+			}
+		}
+		elemField := listType.ElemField()
 		elemType, err := arrowDataTypeToTypeKind(elemField)
 		if err != nil {
 			return bigquery.StandardSQLDataType{}, err
@@ -736,7 +743,15 @@ func arrowValueToQueryParameterValue(field arrow.Field, value arrow.Array, i int
 			qpv.Value = value.ValueStr(i)
 		}
 	case arrow.TIMESTAMP:
-		isZoned := value.DataType().(*arrow.TimestampType).TimeZone != ""
+		tsType := value.DataType().(*arrow.TimestampType)
+		isZoned := tsType.TimeZone != ""
+		toTime, err := tsType.GetToTimeFunc()
+		if err != nil {
+			return bigquery.QueryParameter{}, adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] invalid timestamp timezone: %v", err),
+			}
+		}
 		if isNull {
 			if isZoned {
 				qpv.Value = bigquery.NullTimestamp{}
@@ -744,7 +759,6 @@ func arrowValueToQueryParameterValue(field arrow.Field, value arrow.Array, i int
 				qpv.Value = bigquery.NullDateTime{}
 			}
 		} else {
-			toTime, _ := value.DataType().(*arrow.TimestampType).GetToTimeFunc()
 			ts := toTime(value.(*array.Timestamp).Value(i))
 			if isZoned {
 				// Encoded as an RFC 3339 timestamp with mandatory "Z" time zone string: 1985-04-12T23:20:50.52Z
@@ -784,37 +798,39 @@ func arrowValueToQueryParameterValue(field arrow.Field, value arrow.Array, i int
 		} else {
 			qpv.Value = value.ValueStr(i)
 		}
-	case arrow.LIST, arrow.FIXED_SIZE_LIST, arrow.LIST_VIEW:
+	case arrow.LIST, arrow.LARGE_LIST, arrow.FIXED_SIZE_LIST, arrow.LIST_VIEW, arrow.LARGE_LIST_VIEW:
 		if isNull {
 			return parameter, adbc.Error{
 				Code: adbc.StatusNotImplemented,
 				Msg:  fmt.Sprintf("[bq] Null for parameter type %s is not yet implemented", value.DataType()),
 			}
 		}
-		start, end := value.(*array.List).ValueOffsets(i)
-		elemField := field.Type.(*arrow.ListType).ElemField()
-		arrayValues := make([]bigquery.QueryParameterValue, end-start)
-		for row := start; row < end; row++ {
-			pv, err := arrowValueToQueryParameterValue(elemField, value.(*array.List).ListValues(), int(row))
-			if err != nil {
-				return bigquery.QueryParameter{}, err
-			}
-			arrayValues[row-start].Value = pv.Value
-		}
-		qpv.ArrayValue = arrayValues
-	case arrow.LARGE_LIST_VIEW:
-		if isNull {
-			return parameter, adbc.Error{
-				Code: adbc.StatusNotImplemented,
-				Msg:  fmt.Sprintf("[bq] Null for parameter type %s is not yet implemented", value.DataType()),
+		listVal, ok := value.(array.ListLike)
+		if !ok {
+			return bigquery.QueryParameter{}, adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] unexpected list parameter array type %T", value),
 			}
 		}
-
-		start, end := value.(*array.LargeListView).ValueOffsets(i)
-		elemField := field.Type.(*arrow.LargeListType).ElemField()
+		listType, ok := field.Type.(arrow.ListLikeType)
+		if !ok {
+			return bigquery.QueryParameter{}, adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] unexpected list parameter type %s", field.Type),
+			}
+		}
+		start, end := listVal.ValueOffsets(i)
+		elemField := listType.ElemField()
+		listValues := listVal.ListValues()
+		if start < 0 || end < start || end > int64(listValues.Len()) {
+			return bigquery.QueryParameter{}, adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] invalid list parameter offsets [%d:%d] for child array length %d", start, end, listValues.Len()),
+			}
+		}
 		arrayValues := make([]bigquery.QueryParameterValue, end-start)
 		for row := start; row < end; row++ {
-			pv, err := arrowValueToQueryParameterValue(elemField, value.(*array.LargeListView).ListValues(), int(row))
+			pv, err := arrowValueToQueryParameterValue(elemField, listValues, int(row))
 			if err != nil {
 				return bigquery.QueryParameter{}, err
 			}

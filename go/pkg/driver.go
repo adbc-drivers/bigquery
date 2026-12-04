@@ -1710,6 +1710,7 @@ func BigQueryStatementBindStream(stmt *C.struct_AdbcStatement, stream *C.struct_
 	if e != nil {
 		return C.AdbcStatusCode(errToAdbcErr(err, e))
 	}
+	defer rdr.(array.RecordReader).Release()
 	e = st.stmt.BindStream(st.NewContext(), rdr.(array.RecordReader))
 	return C.AdbcStatusCode(errToAdbcErr(err, e))
 }

@@ -146,8 +146,12 @@ func newRecordReader(ctx context.Context, logger *slog.Logger, client *bigquery.
 
 	defer func() {
 		if err != nil {
-			close(ch)
 			cancelFn()
+			_ = group.Wait()
+			close(ch)
+			for rec := range ch {
+				rec.Release()
+			}
 		}
 	}()
 
