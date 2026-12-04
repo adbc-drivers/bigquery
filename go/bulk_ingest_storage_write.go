@@ -49,6 +49,7 @@ type storageWriteBulkIngestImpl struct {
 
 	casts           []*compute.CastOptions
 	writeClient     *storage.BigQueryWriteClient
+	table           *bigquery.Table
 	tableReference  string
 	streamName      string
 	appendStream    storagepb.BigQueryWrite_AppendRowsClient
@@ -106,15 +107,12 @@ func (impl *storageWriteBulkIngestImpl) createWriteStream(ctx context.Context) e
 }
 
 func (impl *storageWriteBulkIngestImpl) Init(ctx context.Context) error {
-	catalog := impl.options.CatalogName
-	if catalog == "" {
-		catalog = impl.queryConfig.DefaultProjectID
+	table, err := resolveIngestTable(impl.client, &impl.options, impl.queryConfig)
+	if err != nil {
+		return err
 	}
-	schema := impl.options.SchemaName
-	if schema == "" {
-		schema = impl.queryConfig.DefaultDatasetID
-	}
-	impl.tableReference = fmt.Sprintf("projects/%s/datasets/%s/tables/%s", catalog, schema, impl.options.TableName)
+	impl.table = table
+	impl.tableReference = fmt.Sprintf("projects/%s/datasets/%s/tables/%s", table.ProjectID, table.DatasetID, table.TableID)
 
 	// update schema/prepare to transform batches
 	// TODO: this needs to be generalized to cover lists; we have to remove null list values and splice in empty lists instead.
@@ -251,7 +249,7 @@ func (impl *storageWriteBulkIngestImpl) Finalize(ctx context.Context, success bo
 }
 
 func (impl *storageWriteBulkIngestImpl) CreateTable(ctx context.Context, schema *arrow.Schema, ifTableExists driverbase.BulkIngestTableExistsBehavior, ifTableMissing driverbase.BulkIngestTableMissingBehavior) error {
-	return createTableWithAPI(ctx, impl.client, impl.queryConfig, &impl.options, schema, ifTableExists, ifTableMissing)
+	return createTableWithAPI(ctx, impl.table, schema, ifTableExists, ifTableMissing)
 }
 
 func (impl *storageWriteBulkIngestImpl) CreateSink(ctx context.Context, options *driverbase.BulkIngestOptions) (driverbase.BulkIngestSink, error) {

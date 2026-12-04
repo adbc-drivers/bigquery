@@ -294,18 +294,18 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
   Create a new session.
 
 `bigquery.query.default_dataset_id`
-: **Type:** string. **Default:** the current catalog of the connection
+: **Type:** string. **Default:** the current schema of the connection
 
-  The dataset in which to locate unqualified table names.
+  The dataset in which to locate unqualified table names. Also used as the default target dataset for bulk ingestion when `adbc.ingest.target_db_schema` is unset.
 
-  This is more easily accessible through ADBC's current catalog option.
+  This is more easily accessible through ADBC's current schema option.
 
 `bigquery.query.default_project_id`
 : **Type:** string. **Default:** the current catalog of the connection
 
-  The dataset in which to locate unqualified table names.
+  The project in which to locate unqualified table names. Also used as the default target project for bulk ingestion when `adbc.ingest.target_catalog` is unset (falling back to the connection's initial project if empty).
 
-  This is more easily accessible through ADBC's current schema option.
+  This is more easily accessible through ADBC's current catalog option.
 
 `bigquery.query.destination_table`
 : **Type:** string. **Default:** create a temporary table
