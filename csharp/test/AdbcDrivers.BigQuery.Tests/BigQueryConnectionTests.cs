@@ -18,6 +18,7 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
+using System.Net.Http;
 using System.Reflection;
 using System.Security.Cryptography;
 using System.Text.Json;
@@ -25,6 +26,7 @@ using Apache.Arrow.Adbc;
 using Apache.Arrow.Adbc.Telemetry.Traces.Listeners;
 using Apache.Arrow.Adbc.Tracing;
 using Google.Apis.Auth.OAuth2;
+using Google.Cloud.BigQuery.V2;
 using Xunit;
 
 namespace AdbcDrivers.BigQuery.Tests
@@ -945,6 +947,77 @@ namespace AdbcDrivers.BigQuery.Tests
 
             ActivitySource source = Assert.Single(capturedSources);
             Assert.False(source.HasListeners());
+        }
+
+        #endregion
+
+        #region Replaced Client Disposal Tests
+
+        [Fact]
+        public void Open_WhenReplacingClient_DisposesPreviousClient()
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "project-1",
+                [BigQueryParameters.AccessToken] = "token-1",
+            };
+
+            using var connection = new BigQueryConnection(properties);
+            BigQueryClient firstClient = connection.Open();
+            BigQueryClient secondClient = connection.Open("project-2");
+
+            Assert.NotSame(firstClient, secondClient);
+            Assert.Same(secondClient, connection.Client);
+            Assert.Equal("project-2", secondClient.ProjectId);
+
+            // Disposing BigQueryClient disposes its underlying BigqueryService / HttpClient.
+            Assert.Throws<ObjectDisposedException>(() =>
+                firstClient.Service.HttpClient.SendAsync(new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1/")).GetAwaiter().GetResult());
+        }
+
+        [Fact]
+        public void SetOption_AccessToken_DisposesPreviousClient()
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "project-1",
+                [BigQueryParameters.AccessToken] = "token-1",
+            };
+
+            using var connection = new BigQueryConnection(properties);
+            BigQueryClient originalClient = connection.Open();
+
+            connection.SetOption(BigQueryParameters.AccessToken, "token-2");
+
+            Assert.NotNull(connection.Client);
+            Assert.NotSame(originalClient, connection.Client);
+            Assert.Throws<ObjectDisposedException>(() =>
+                originalClient.Service.HttpClient.SendAsync(new HttpRequestMessage(HttpMethod.Get, "http://127.0.0.1/")).GetAwaiter().GetResult());
+        }
+
+        [Fact]
+        public void Open_WhenRebuildFails_LeavesExistingClientUndisposed()
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "project-1",
+                [BigQueryParameters.AccessToken] = "token-1",
+            };
+
+            using var connection = new BigQueryConnection(properties);
+            BigQueryClient originalClient = connection.Open();
+
+            // Simulate a failure in SetCredential() on a subsequent Open().
+            GetPropertiesDictionary(connection)[BigQueryParameters.AuthenticationType] = "invalid-auth";
+
+            Assert.Throws<ArgumentException>(() => connection.Open());
+            Assert.Same(originalClient, connection.Client);
+            // Existing client must still be usable (not disposed).
+            originalClient.Service.HttpClient.Timeout = TimeSpan.FromSeconds(123);
+            Assert.Equal(TimeSpan.FromSeconds(123), originalClient.Service.HttpClient.Timeout);
         }
 
         #endregion

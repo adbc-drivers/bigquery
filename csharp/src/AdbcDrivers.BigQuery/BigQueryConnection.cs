@@ -420,10 +420,14 @@ namespace AdbcDrivers.BigQuery
 
             lock (_clientTimeoutLock)
             {
-                TimeSpan currentTimeout = Client.Service.HttpClient.Timeout;
+                BigQueryClient? currentClient = Client;
+                if (currentClient == null)
+                    return;
+
+                TimeSpan currentTimeout = currentClient.Service.HttpClient.Timeout;
                 if (requiredTimeout > currentTimeout)
                 {
-                    Client.Service.HttpClient.Timeout = requiredTimeout;
+                    currentClient.Service.HttpClient.Timeout = requiredTimeout;
                     activity?.AddBigQueryTag("client.timeout.adjusted_for_statement_override", true);
                     activity?.AddBigQueryParameterTag(BigQueryParameters.ClientTimeout, requiredSeconds);
                 }
@@ -557,12 +561,31 @@ namespace AdbcDrivers.BigQuery
 
                 BigQueryClient client = bigQueryClientBuilder.Build();
 
-                if (clientTimeout.HasValue)
+                try
                 {
-                    client.Service.HttpClient.Timeout = clientTimeout.Value;
+                    if (clientTimeout.HasValue)
+                    {
+                        client.Service.HttpClient.Timeout = clientTimeout.Value;
+                    }
+                }
+                catch
+                {
+                    client.Dispose();
+                    throw;
                 }
 
-                Client = client;
+                BigQueryClient? previousClient;
+                lock (_clientTimeoutLock)
+                {
+                    previousClient = Client;
+                    Client = client;
+                }
+
+                if (!ReferenceEquals(previousClient, client))
+                {
+                    previousClient?.Dispose();
+                }
+
                 return client;
             }, ClassName + "." + nameof(Open));
         }
@@ -993,7 +1016,7 @@ namespace AdbcDrivers.BigQuery
         internal void UpdateClientToken()
         {
             // there isn't a way to set the credentials, just need to open a new client
-            Client = Open();
+            Open();
         }
 
         /// <summary>
