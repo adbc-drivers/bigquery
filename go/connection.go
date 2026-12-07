@@ -921,13 +921,13 @@ func (c *connectionImpl) hasImpersonationOptions() bool {
 }
 
 func (c *connectionImpl) impersonationConfig() impersonate.CredentialsConfig {
-	// Unset (0) lets the impersonate package refresh 1h tokens; any explicit lifetime yields a static token
 	return impersonate.CredentialsConfig{
 		TargetPrincipal: c.impersonateTargetPrincipal,
 		Delegates:       c.impersonateDelegates,
 		Scopes:          c.impersonateScopes,
-		Lifetime:        c.impersonateLifetime,
-		Subject:         c.impersonateSubject,
+		// Unset (0) lets the impersonate package refresh 1h tokens; any explicit lifetime yields a static token
+		Lifetime: c.impersonateLifetime,
+		Subject:  c.impersonateSubject,
 	}
 }
 
