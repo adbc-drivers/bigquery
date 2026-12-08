@@ -258,3 +258,20 @@ func TestSkipOptionsRoundTripAndValidate(t *testing.T) {
 		}
 	}
 }
+
+func TestTableTypeMetadata(t *testing.T) {
+	require.Equal(t, "TABLE", canonicalTableType("BASE TABLE"))
+	for _, tc := range []struct {
+		metadata bigquery.TableMetadata
+		want     string
+	}{
+		{bigquery.TableMetadata{Type: bigquery.RegularTable}, "TABLE"},
+		{bigquery.TableMetadata{Type: bigquery.RegularTable, CloneDefinition: &bigquery.CloneDefinition{}}, "TABLE"},
+		{bigquery.TableMetadata{Type: bigquery.MaterializedView}, "MATERIALIZED VIEW"},
+	} {
+		info, err := tableInfoFromMetadata("catalog", "schema", "table", &tc.metadata, nil)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, info.TableType)
+		require.Equal(t, tc.want, canonicalTableType(tc.want))
+	}
+}
