@@ -167,6 +167,10 @@ func (c *connectionImpl) GetTablesForDBSchema(ctx context.Context, catalog strin
 	tables := make([]*bigquery.Table, 0)
 	for {
 		table, err := it.Next()
+		if apiErr, ok := errors.AsType[*googleapi.Error](err); ok && apiErr.Code == http.StatusNotFound {
+			// TOC/TOU - skip, don't error
+			return []driverbase.TableInfo{}, nil
+		}
 		if err == iterator.Done {
 			break
 		}
