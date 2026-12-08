@@ -40,7 +40,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sync/errgroup"
 	bq "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/option"
 )
@@ -522,84 +521,82 @@ func TestArrowValueToQueryParameterValueInvalidTimestampTimezone(t *testing.T) {
 	}
 }
 
-func TestCleanupRecordReaderWaitsForBlockedWorkerAndDrainsChannel(t *testing.T) {
-	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	defer mem.AssertSize(t, 0)
+func TestPositiveIntOptionValidation(t *testing.T) {
+	ctx := context.Background()
+	cnxn := &connectionImpl{resultRecordBufferSize: 200, prefetchConcurrency: 10}
+	stmt := &statement{resultRecordBufferSize: 200, prefetchConcurrency: 10}
 
+	for _, bad := range []int64{-1, 0, maxQueryResultBufferSize + 1} {
+		requireStatus(t, cnxn.SetOptionInt(ctx, OptionQueryResultBufferSize, bad), adbc.StatusInvalidArgument)
+		requireStatus(t, stmt.SetOptionInt(ctx, OptionQueryResultBufferSize, bad), adbc.StatusInvalidArgument)
+	}
+	for _, bad := range []int64{-1, 0} {
+		requireStatus(t, cnxn.SetOptionInt(ctx, OptionQueryPrefetchConcurrency, bad), adbc.StatusInvalidArgument)
+		requireStatus(t, stmt.SetOptionInt(ctx, OptionQueryPrefetchConcurrency, bad), adbc.StatusInvalidArgument)
+	}
+	require.Equal(t, 200, cnxn.resultRecordBufferSize)
+	require.Equal(t, 10, stmt.prefetchConcurrency)
+
+	require.NoError(t, cnxn.SetOptionInt(ctx, OptionQueryResultBufferSize, maxQueryResultBufferSize))
+	require.NoError(t, stmt.SetOptionInt(ctx, OptionQueryPrefetchConcurrency, 1))
+
+	_, err := newStreamingReader(ctx, arrow.NewSchema(nil, nil), 0, func(context.Context, chan<- arrow.RecordBatch) error { return nil })
+	requireStatus(t, err, adbc.StatusInvalidArgument)
+}
+
+func TestStreamingReaderBackpressureErrorAndRelease(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(t, 0)
 	schema := arrow.NewSchema([]arrow.Field{{Name: "v", Type: arrow.PrimitiveTypes.Int64}}, nil)
-	makeBatch := func(v int64) arrow.RecordBatch {
-		bldr := array.NewRecordBuilder(mem, schema)
-		defer bldr.Release()
-		bldr.Field(0).(*array.Int64Builder).Append(v)
-		return bldr.NewRecordBatch()
-	}
-	batch1 := makeBatch(1)
-	defer batch1.Release()
-	batch2 := makeBatch(2)
-	defer batch2.Release()
 
-	ch := make(chan arrow.RecordBatch, 1)
-	group, groupCtx := errgroup.WithContext(context.Background())
-	ctx, cancelFn := context.WithCancel(groupCtx)
-
-	workerBlocked := make(chan struct{})
-	workerCancelled := make(chan struct{})
-	allowWorkerExit := make(chan struct{})
-	workerExited := make(chan struct{})
-
-	group.Go(func() error {
-		defer close(workerExited)
-		batch1.Retain()
-		ch <- batch1
-
-		batch2.Retain()
-		close(workerBlocked)
-		select {
-		case ch <- batch2:
-			return errors.New("unexpectedly sent second batch into full channel")
-		case <-ctx.Done():
-			batch2.Release()
-			close(workerCancelled)
-			<-allowWorkerExit
-			return checkContext(ctx, nil)
+	newSource := func(n int) array.RecordReader {
+		batches := make([]arrow.RecordBatch, n)
+		for i := range n {
+			b := array.NewRecordBuilder(alloc, schema)
+			b.Field(0).(*array.Int64Builder).Append(int64(i))
+			batches[i] = b.NewRecordBatch()
+			b.Release()
 		}
+		src, err := array.NewRecordReader(schema, batches)
+		require.NoError(t, err)
+		for _, rec := range batches {
+			rec.Release()
+		}
+		return src
+	}
+
+	// Exceeding buffer size (5 batches > buffer 1) must stream without deadlock.
+	rdr, err := newStreamingReader(context.Background(), schema, 1, func(ctx context.Context, ch chan<- arrow.RecordBatch) error {
+		return pumpRecordBatches(ctx, newSource(5), ch)
 	})
+	require.NoError(t, err)
+	count := 0
+	for rdr.Next() {
+		count++
+	}
+	require.Equal(t, 5, count)
+	require.NoError(t, rdr.Err())
+	rdr.Release()
 
-	select {
-	case <-workerBlocked:
-	case <-time.After(5 * time.Second):
-		t.Fatal("worker did not buffer first batch and prepare second send")
+	// Mid-stream error propagates without send-on-closed-channel panic or leak.
+	errBoom := errors.New("boom")
+	rdr, err = newStreamingReader(context.Background(), schema, 1, func(ctx context.Context, ch chan<- arrow.RecordBatch) error {
+		if err := pumpRecordBatches(ctx, newSource(3), ch); err != nil {
+			return err
+		}
+		return errBoom
+	})
+	require.NoError(t, err)
+	for rdr.Next() {
 	}
-	require.Len(t, ch, 1)
+	require.ErrorIs(t, rdr.Err(), errBoom)
+	rdr.Release()
 
-	cleanupDone := make(chan struct{})
-	go func() {
-		cleanupRecordReader(cancelFn, group, ch)
-		close(cleanupDone)
-	}()
-
-	select {
-	case <-workerCancelled:
-	case <-time.After(5 * time.Second):
-		t.Fatal("worker did not observe context cancellation")
-	}
-	select {
-	case <-cleanupDone:
-		t.Fatal("cleanupRecordReader returned before worker exited")
-	default:
-	}
-
-	close(allowWorkerExit)
-	select {
-	case <-cleanupDone:
-	case <-time.After(5 * time.Second):
-		t.Fatal("cleanupRecordReader did not return after worker exited")
-	}
-	select {
-	case <-workerExited:
-	default:
-		t.Fatal("worker had not exited when cleanupRecordReader returned")
-	}
-	_, open := <-ch
-	require.False(t, open)
+	// Early Release() while producer is blocked drains buffered batches with 0 leaks.
+	rdr, err = newStreamingReader(context.Background(), schema, 1, func(ctx context.Context, ch chan<- arrow.RecordBatch) error {
+		return pumpRecordBatches(ctx, newSource(10), ch)
+	})
+	require.NoError(t, err)
+	require.True(t, rdr.Next())
+	rdr.Release()
 }

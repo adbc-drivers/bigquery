@@ -30,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
@@ -841,10 +842,18 @@ func (c *connectionImpl) SetOptionInt(ctx context.Context, key string, value int
 	key = remapOption(key)
 	switch key {
 	case OptionQueryResultBufferSize:
-		c.resultRecordBufferSize = int(value)
+		v, err := validatePositiveIntOption(key, value, maxQueryResultBufferSize)
+		if err != nil {
+			return err
+		}
+		c.resultRecordBufferSize = v
 		return nil
 	case OptionQueryPrefetchConcurrency:
-		c.prefetchConcurrency = int(value)
+		v, err := validatePositiveIntOption(key, value, math.MaxInt)
+		if err != nil {
+			return err
+		}
+		c.prefetchConcurrency = v
 		return nil
 	default:
 		return c.ConnectionImplBase.SetOptionInt(ctx, key, value)
