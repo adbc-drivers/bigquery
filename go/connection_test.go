@@ -27,11 +27,13 @@ import (
 
 	"cloud.google.com/go/bigquery"
 	"github.com/adbc-drivers/driverbase-go/driverbase"
+	"github.com/adbc-drivers/driverbase-go/testutil"
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 	"google.golang.org/api/googleapi"
+	"google.golang.org/api/option"
 )
 
 // fakeTableGetter stands in for tables.get: each call takes a second (of
@@ -270,7 +272,7 @@ func TestSetCurrentCatalog(t *testing.T) {
 		storageEndpoint: "127.0.0.1:1",
 	}
 	require.NoError(t, c.newClient(ctx))
-	defer func() { require.NoError(t, c.Close(ctx)) }()
+	defer testutil.CheckedCloseWithContext(t, c, ctx)
 	origClient := c.client
 
 	for _, invalid := range []string{"", "   ", "\t\n", " project-B", "project-B\n", bigquery.DetectProjectID} {
@@ -290,7 +292,7 @@ func TestSetCurrentCatalog(t *testing.T) {
 
 	stmt, err := c.NewStatement(ctx)
 	require.NoError(t, err)
-	defer func() { require.NoError(t, stmt.Close(ctx)) }()
+	defer testutil.CheckedCloseWithContext(t, stmt, ctx)
 	defaultProject, err := stmt.(adbc.GetSetOptionsWithContext).GetOption(ctx, OptionQueryDefaultProjectID)
 	require.NoError(t, err)
 	require.Equal(t, "project-B", defaultProject)
@@ -308,7 +310,7 @@ func TestNewClient_ResolvesDetectProjectID(t *testing.T) {
 		storageEndpoint: "127.0.0.1:1",
 	}
 	require.NoError(t, c.newClient(ctx))
-	defer func() { require.NoError(t, c.Close(ctx)) }()
+	defer testutil.CheckedCloseWithContext(t, c, ctx)
 
 	gotCatalog, err := c.GetCurrentCatalog(ctx)
 	require.NoError(t, err)
@@ -317,8 +319,72 @@ func TestNewClient_ResolvesDetectProjectID(t *testing.T) {
 
 	stmt, err := c.NewStatement(ctx)
 	require.NoError(t, err)
-	defer func() { require.NoError(t, stmt.Close(ctx)) }()
+	defer testutil.CheckedCloseWithContext(t, stmt, ctx)
 	defaultProject, err := stmt.(adbc.GetSetOptionsWithContext).GetOption(ctx, OptionQueryDefaultProjectID)
 	require.NoError(t, err)
 	require.Equal(t, "detected-project", defaultProject)
+}
+
+func TestResolveIngestTable(t *testing.T) {
+	client, err := bigquery.NewClient(context.Background(), "project-A", option.WithoutAuthentication())
+	require.NoError(t, err)
+	t.Cleanup(func() { testutil.CheckedClose(t, client) })
+
+	cases := []struct {
+		name        string
+		opts        driverbase.BulkIngestOptions
+		qcfg        bigquery.QueryConfig
+		wantProject string
+		wantDataset string
+		wantErr     adbc.Status
+	}{
+		{
+			name:        "explicit catalog and schema override defaults",
+			opts:        driverbase.BulkIngestOptions{CatalogName: "project-C", SchemaName: "ds-C", TableName: "tbl"},
+			qcfg:        bigquery.QueryConfig{DefaultProjectID: "project-B", DefaultDatasetID: "ds-B"},
+			wantProject: "project-C",
+			wantDataset: "ds-C",
+		},
+		{
+			name:        "default project with explicit schema",
+			opts:        driverbase.BulkIngestOptions{SchemaName: "ds-C", TableName: "tbl"},
+			qcfg:        bigquery.QueryConfig{DefaultProjectID: "project-B", DefaultDatasetID: "ds-B"},
+			wantProject: "project-B",
+			wantDataset: "ds-C",
+		},
+		{
+			name:        "default project and default dataset",
+			opts:        driverbase.BulkIngestOptions{TableName: "tbl"},
+			qcfg:        bigquery.QueryConfig{DefaultProjectID: "project-B", DefaultDatasetID: "ds-B"},
+			wantProject: "project-B",
+			wantDataset: "ds-B",
+		},
+		{
+			name:        "fallback to client project when default project empty",
+			opts:        driverbase.BulkIngestOptions{TableName: "tbl"},
+			qcfg:        bigquery.QueryConfig{DefaultDatasetID: "ds-B"},
+			wantProject: "project-A",
+			wantDataset: "ds-B",
+		},
+		{
+			name:    "missing schema returns invalid state",
+			opts:    driverbase.BulkIngestOptions{TableName: "tbl"},
+			qcfg:    bigquery.QueryConfig{DefaultProjectID: "project-B"},
+			wantErr: adbc.StatusInvalidState,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tbl, err := resolveIngestTable(client, &tc.opts, tc.qcfg)
+			if tc.wantErr != adbc.StatusOK {
+				requireStatus(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantProject, tbl.ProjectID)
+			require.Equal(t, tc.wantDataset, tbl.DatasetID)
+			require.Equal(t, "tbl", tbl.TableID)
+		})
+	}
 }
