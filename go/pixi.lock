@@ -43,7 +43,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/linux-64/liblzma-5.8.5-h7cc23a3_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libmpdec-4.0.0-hb03c661_2.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libpython-3.14.10-hd51c5da_101_cp314.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-64/libsqlite-3.54.1-h0737f62_101.conda
+      - conda: https://conda.anaconda.org/conda-forge/linux-64/libsqlite-3.55.0-h0737f62_100.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libuuid-2.42.4-hcfc3c73_1.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/libzlib-1.3.2-hc0fcb76_4.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-64/ncurses-6.6-hdb14827_1.conda
@@ -55,12 +55,12 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.11.20-hbd8a1cb_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/python_abi-3.14-9_cp314.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
-      - pypi: git+https://github.com/adbc-drivers/dev#40976abc407cd8632a057a22e1f39fe573c311c1
+      - pypi: git+https://github.com/adbc-drivers/dev#3168cd1031a7d471fc0b0a3984d9d5b3b5e43d39
       - pypi: git+https://github.com/adbc-drivers/validation#be81844a613410ef4497b1c9149a790382478d43
       - pypi: https://files.pythonhosted.org/packages/0d/3e/da0560077b09e964a42c9e4ec735610aaf24e8f010aa46d33c3ef62760e1/duckdb-2.0.1-cp312-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
-      - pypi: https://files.pythonhosted.org/packages/12/48/86d2ae4d5a581ab9f01c2b9bcfe5e53dcd40392c2bb165e51d0401119d29/sqlglot-30.38.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/1a/b2/3b613e8a32f9de30d202ae40031f4946248eb716797a3ecb4fc9d9610ef5/idna-3.21-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/2b/2c/1759a417eae4d90c390737eccf1098033779f2a8d6d8952d2f208cd236fd/adbc_driver_manager-1.13.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl
+      - pypi: https://files.pythonhosted.org/packages/31/5b/48126d2fbeaa541ee9717200ad991feccb489b656b83ce28e4a44b01a914/sqlglot-30.39.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/3b/e7/fc53dfd2f9469cce9be9c58385bdcdb5087e790c135c9dadd4cc8401bb3d/platformdirs-4.14.9-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/40/9e/2b38731e0fc536806f16490e1a12d7f0dc2a1235aa8cc07bcc75416a7daa/pluggy-1.7.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl
@@ -100,7 +100,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/liblzma-5.8.5-h5bc82ec_0.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libmpdec-4.0.0-he30d5cf_2.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libpython-3.14.10-h150030a_101_cp314.conda
-      - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libsqlite-3.54.1-hd26f1b6_101.conda
+      - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libsqlite-3.55.0-hd26f1b6_100.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libuuid-2.42.4-hd6fdeab_1.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libzlib-1.3.2-hef77f89_4.conda
       - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/ncurses-6.6-h2b6f883_1.conda
@@ -112,12 +112,12 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/noarch/ca-certificates-2026.11.20-hbd8a1cb_0.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/python_abi-3.14-9_cp314.conda
       - conda: https://conda.anaconda.org/conda-forge/noarch/tzdata-2026e-h5d301ff_0.conda
-      - pypi: git+https://github.com/adbc-drivers/dev#40976abc407cd8632a057a22e1f39fe573c311c1
+      - pypi: git+https://github.com/adbc-drivers/dev#3168cd1031a7d471fc0b0a3984d9d5b3b5e43d39
       - pypi: git+https://github.com/adbc-drivers/validation#be81844a613410ef4497b1c9149a790382478d43
       - pypi: https://files.pythonhosted.org/packages/07/dd/5363a6103751fa0ac644c0db1875b495e3297b9f15fa04fe5ce4cf2da1ed/adbc_driver_manager-1.13.0-cp314-cp314-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl
-      - pypi: https://files.pythonhosted.org/packages/12/48/86d2ae4d5a581ab9f01c2b9bcfe5e53dcd40392c2bb165e51d0401119d29/sqlglot-30.38.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/1a/b2/3b613e8a32f9de30d202ae40031f4946248eb716797a3ecb4fc9d9610ef5/idna-3.21-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/2c/d2/65e72713f60b02d93798f012faedf364e9cbc5e6b7ef123392872f779dfe/duckdb-2.0.1-cp312-abi3-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl
+      - pypi: https://files.pythonhosted.org/packages/31/5b/48126d2fbeaa541ee9717200ad991feccb489b656b83ce28e4a44b01a914/sqlglot-30.39.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/3b/e7/fc53dfd2f9469cce9be9c58385bdcdb5087e790c135c9dadd4cc8401bb3d/platformdirs-4.14.9-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/40/9e/2b38731e0fc536806f16490e1a12d7f0dc2a1235aa8cc07bcc75416a7daa/pluggy-1.7.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl
@@ -156,7 +156,7 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/liblzma-5.8.5-hd9a3630_0.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libmpdec-4.0.0-h84a0fba_2.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libpython-3.14.10-h0af5753_101_cp314.conda
-      - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libsqlite-3.54.1-h34a968b_101.conda
+      - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libsqlite-3.55.0-hcf5279c_100.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libzlib-1.3.2-hd9a3630_4.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/ncurses-6.6-he64c551_1.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/openssl-3.6.5-h55eecbc_0.conda
@@ -164,11 +164,11 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/readline-8.3-h8b90a29_1.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/tk-8.6.13-hbeba79b_4.conda
       - conda: https://conda.anaconda.org/conda-forge/osx-arm64/zstd-1.6.0-hc9dc16f_0.conda
-      - pypi: git+https://github.com/adbc-drivers/dev#40976abc407cd8632a057a22e1f39fe573c311c1
+      - pypi: git+https://github.com/adbc-drivers/dev#3168cd1031a7d471fc0b0a3984d9d5b3b5e43d39
       - pypi: git+https://github.com/adbc-drivers/validation#be81844a613410ef4497b1c9149a790382478d43
-      - pypi: https://files.pythonhosted.org/packages/12/48/86d2ae4d5a581ab9f01c2b9bcfe5e53dcd40392c2bb165e51d0401119d29/sqlglot-30.38.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/1a/b2/3b613e8a32f9de30d202ae40031f4946248eb716797a3ecb4fc9d9610ef5/idna-3.21-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/27/18/6adcb65a7ed3ba3a815f832f3fade3de9891f6e8c4cd7f9d6d7ee8e565eb/whenever-0.11.0-cp314-cp314-macosx_11_0_arm64.whl
+      - pypi: https://files.pythonhosted.org/packages/31/5b/48126d2fbeaa541ee9717200ad991feccb489b656b83ce28e4a44b01a914/sqlglot-30.39.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/3b/e7/fc53dfd2f9469cce9be9c58385bdcdb5087e790c135c9dadd4cc8401bb3d/platformdirs-4.14.9-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/40/9e/2b38731e0fc536806f16490e1a12d7f0dc2a1235aa8cc07bcc75416a7daa/pluggy-1.7.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/47/a0/596e90687f39982443bb5353e68d5b483169423d5c25bd6d0463835ed59c/adbc_driver_manager-1.13.0-cp314-cp314-macosx_11_0_arm64.whl
@@ -208,22 +208,22 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/win-64/liblzma-5.8.5-h6590445_0.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/libmpdec-4.0.0-hfd05255_2.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/libpython-3.14.10-h33ed8cb_101_cp314.conda
-      - conda: https://conda.anaconda.org/conda-forge/win-64/libsqlite-3.54.1-hf5d6505_101.conda
+      - conda: https://conda.anaconda.org/conda-forge/win-64/libsqlite-3.55.0-h6990d8e_100.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/libzlib-1.3.2-h6590445_4.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/openssl-3.6.5-hf411b9b_0.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/python-3.14.10-h13615cc_101_cp314.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/tk-8.6.13-h967ab96_4.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/ucrt-10.0.26100.0-h57928b3_0.conda
-      - conda: https://conda.anaconda.org/conda-forge/win-64/vc-14.5-h17caf24_45.conda
-      - conda: https://conda.anaconda.org/conda-forge/win-64/vc14_runtime-14.52.37029-hfcedb63_45.conda
-      - conda: https://conda.anaconda.org/conda-forge/win-64/vcomp14-14.52.37029-h54d7a3b_45.conda
+      - conda: https://conda.anaconda.org/conda-forge/win-64/vc-14.5-h17caf24_46.conda
+      - conda: https://conda.anaconda.org/conda-forge/win-64/vc14_runtime-14.52.37029-h0e191be_46.conda
+      - conda: https://conda.anaconda.org/conda-forge/win-64/vcomp14-14.52.37029-h54d7a3b_46.conda
       - conda: https://conda.anaconda.org/conda-forge/win-64/zstd-1.6.0-h49982e4_0.conda
-      - pypi: git+https://github.com/adbc-drivers/dev#40976abc407cd8632a057a22e1f39fe573c311c1
+      - pypi: git+https://github.com/adbc-drivers/dev#3168cd1031a7d471fc0b0a3984d9d5b3b5e43d39
       - pypi: git+https://github.com/adbc-drivers/validation#be81844a613410ef4497b1c9149a790382478d43
       - pypi: https://files.pythonhosted.org/packages/0a/66/9a06c2227fedfd4919f0eaaa8b94377d9730882a7e4f95823c9a331ab5e1/tzdata-2026.6-py2.py3-none-any.whl
-      - pypi: https://files.pythonhosted.org/packages/12/48/86d2ae4d5a581ab9f01c2b9bcfe5e53dcd40392c2bb165e51d0401119d29/sqlglot-30.38.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/1a/b2/3b613e8a32f9de30d202ae40031f4946248eb716797a3ecb4fc9d9610ef5/idna-3.21-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/1c/18/2cd453cc2e282d465e9c9b60834d6ca17601dc08e2d402751cb40af92356/pyarrow-26.0.1-cp314-cp314-win_amd64.whl
+      - pypi: https://files.pythonhosted.org/packages/31/5b/48126d2fbeaa541ee9717200ad991feccb489b656b83ce28e4a44b01a914/sqlglot-30.39.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/3b/e7/fc53dfd2f9469cce9be9c58385bdcdb5087e790c135c9dadd4cc8401bb3d/platformdirs-4.14.9-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/40/9e/2b38731e0fc536806f16490e1a12d7f0dc2a1235aa8cc07bcc75416a7daa/pluggy-1.7.0-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/49/d3/b8441a820a491ddfc024b0b0cf0393375b75ea13866d9c66727e54c2fc80/typing_extensions-4.16.0-py3-none-any.whl
@@ -265,16 +265,16 @@ environments:
       - conda: https://conda.anaconda.org/conda-forge/win-arm64/liblzma-5.8.5-h0bb01de_0.conda
       - conda: https://conda.anaconda.org/conda-forge/win-arm64/libmpdec-4.0.0-hfbbf558_2.conda
       - conda: https://conda.anaconda.org/conda-forge/win-arm64/libpython-3.14.10-h2d964f6_101_cp314.conda
-      - conda: https://conda.anaconda.org/conda-forge/win-arm64/libsqlite-3.54.1-h8de43fd_101.conda
+      - conda: https://conda.anaconda.org/conda-forge/win-arm64/libsqlite-3.55.0-hfe67d40_100.conda
       - conda: https://conda.anaconda.org/conda-forge/win-arm64/libzlib-1.3.2-h0bb01de_4.conda
       - conda: https://conda.anaconda.org/conda-forge/win-arm64/openssl-3.6.5-h3d85b8a_0.conda
       - conda: https://conda.anaconda.org/conda-forge/win-arm64/python-3.14.10-he595c53_101_cp314.conda
       - conda: https://conda.anaconda.org/conda-forge/win-arm64/tk-8.6.13-hdbd296b_4.conda
-      - conda: https://conda.anaconda.org/conda-forge/win-arm64/vc-14.5-h6c818e4_45.conda
-      - conda: https://conda.anaconda.org/conda-forge/win-arm64/vc14_runtime-14.52.37029-h0c4b170_45.conda
-      - conda: https://conda.anaconda.org/conda-forge/win-arm64/vcomp14-14.52.37029-hfab8c92_45.conda
+      - conda: https://conda.anaconda.org/conda-forge/win-arm64/vc-14.5-h6c818e4_46.conda
+      - conda: https://conda.anaconda.org/conda-forge/win-arm64/vc14_runtime-14.52.37029-h4411fb7_46.conda
+      - conda: https://conda.anaconda.org/conda-forge/win-arm64/vcomp14-14.52.37029-hfab8c92_46.conda
       - conda: https://conda.anaconda.org/conda-forge/win-arm64/zstd-1.6.0-h9fc97b2_0.conda
-      - pypi: git+https://github.com/adbc-drivers/dev#40976abc407cd8632a057a22e1f39fe573c311c1
+      - pypi: git+https://github.com/adbc-drivers/dev#3168cd1031a7d471fc0b0a3984d9d5b3b5e43d39
       - pypi: https://files.pythonhosted.org/packages/1a/b2/3b613e8a32f9de30d202ae40031f4946248eb716797a3ecb4fc9d9610ef5/idna-3.21-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/3b/e7/fc53dfd2f9469cce9be9c58385bdcdb5087e790c135c9dadd4cc8401bb3d/platformdirs-4.14.9-py3-none-any.whl
       - pypi: https://files.pythonhosted.org/packages/40/9e/2b38731e0fc536806f16490e1a12d7f0dc2a1235aa8cc07bcc75416a7daa/pluggy-1.7.0-py3-none-any.whl
@@ -444,9 +444,9 @@ packages:
     - libpython >=3.14,<4.0a0
   size: 10583500
   timestamp: 1795752340525
-- conda: https://conda.anaconda.org/conda-forge/linux-64/libsqlite-3.54.1-h0737f62_101.conda
-  sha256: c294029f893d05286f1061bbab85b820f1eea73dd859af4bcc619197bcc34810
-  md5: 36e097bf5f1e0699e88c8ac801f2dc65
+- conda: https://conda.anaconda.org/conda-forge/linux-64/libsqlite-3.55.0-h0737f62_100.conda
+  sha256: bd0b15ef6da53c7ab1e762a19ed5ac97b24e25bc6034d5f13c011444fb375b23
+  md5: 58aa278e4b324ff08a42ddb01ced45bd
   depends:
   - __glibc >=2.17,<3.0.a0
   - libgcc >=15
@@ -457,9 +457,9 @@ packages:
   purls: []
   run_exports:
     weak:
-    - libsqlite >=3.54.1,<4.0a0
-  size: 980491
-  timestamp: 1793051548007
+    - libsqlite >=3.55.0,<4.0a0
+  size: 997917
+  timestamp: 1796702212831
 - conda: https://conda.anaconda.org/conda-forge/linux-64/libuuid-2.42.4-hcfc3c73_1.conda
   sha256: 0e2e8f2daa9306e67f046e31092d637431d8cf0a26c407ab22401d108c2d4631
   md5: d852293faea3c04a6e896b908b43aded
@@ -726,9 +726,9 @@ packages:
     - libpython >=3.14,<4.0a0
   size: 9738065
   timestamp: 1795751984825
-- conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libsqlite-3.54.1-hd26f1b6_101.conda
-  sha256: 61a67f7085f497fa7622c6e1ae8611b8b2796a2eca70dcecc8d9124ca4f0d46b
-  md5: e5ac4a3119ab693d90cd7599982a791e
+- conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libsqlite-3.55.0-hd26f1b6_100.conda
+  sha256: d885468db8b35c5961bcf348faf873c340ecaaddce49e14d0b8f2adc38d9d953
+  md5: ef90cb7f68ac28e9dab3cc95937f928e
   depends:
   - libgcc >=15
   - libzlib >=1.3.2,<2.0a0
@@ -738,9 +738,9 @@ packages:
   purls: []
   run_exports:
     weak:
-    - libsqlite >=3.54.1,<4.0a0
-  size: 977839
-  timestamp: 1793051533271
+    - libsqlite >=3.55.0,<4.0a0
+  size: 995921
+  timestamp: 1796702252231
 - conda: https://conda.anaconda.org/conda-forge/linux-aarch64/libuuid-2.42.4-hd6fdeab_1.conda
   sha256: 66d4d6201d52b4e3679dcfcc73658902a1cfb1a096f9d72a7b2d93d78e13948a
   md5: 394dc5a24e06bdea0b41389d1eee9a23
@@ -986,9 +986,9 @@ packages:
     - libpython >=3.14,<4.0a0
   size: 1896693
   timestamp: 1795751342080
-- conda: https://conda.anaconda.org/conda-forge/osx-arm64/libsqlite-3.54.1-h34a968b_101.conda
-  sha256: c49adf700ad17332b938ac627845a3fdc70a0810660d3ec3814de25b156fbf60
-  md5: 6b3b2ea51e2685192a790730c59dbb01
+- conda: https://conda.anaconda.org/conda-forge/osx-arm64/libsqlite-3.55.0-hcf5279c_100.conda
+  sha256: 271255af7c1a7d5fb9dcc5d626124249a1fab51d3b8241fcaf2e2aa0ae4745cc
+  md5: ba202505e4176bf89034643887634fe3
   depends:
   - __osx >=11.0
   - libzlib >=1.3.2,<2.0a0
@@ -998,9 +998,9 @@ packages:
   purls: []
   run_exports:
     weak:
-    - libsqlite >=3.54.1,<4.0a0
-  size: 949450
-  timestamp: 1793051666641
+    - libsqlite >=3.55.0,<4.0a0
+  size: 967665
+  timestamp: 1796702150795
 - conda: https://conda.anaconda.org/conda-forge/osx-arm64/libzlib-1.3.2-hd9a3630_4.conda
   sha256: 0e4f1c06ab6a229b88e87ae0bb0359303cd6ee0d61e26bdeb93fd63e4c321d6e
   md5: 87e9d8590f17813936953658ccbaa72d
@@ -1197,20 +1197,20 @@ packages:
   run_exports: {}
   size: 52044
   timestamp: 1795752254459
-- conda: https://conda.anaconda.org/conda-forge/win-64/libsqlite-3.54.1-hf5d6505_101.conda
-  sha256: 1f7ddd7d9383cf6ab6ee5a3a84e07a679a8539edc0ddd05fe476ff08142bf742
-  md5: 3fd1cac4336c12f2fb5545a999d7e9b6
+- conda: https://conda.anaconda.org/conda-forge/win-64/libsqlite-3.55.0-h6990d8e_100.conda
+  sha256: d54bb174f8366766280a1383561afb923c0053e9eb350d47ac72d670597fe66b
+  md5: b3069ab4e21032ce9107313cba4f6197
   depends:
   - ucrt >=10.0.20348.0
   - vc >=14.3,<15
-  - vc14_runtime >=14.44.35208
+  - vc14_runtime >=14.44.35211
   license: blessing
   purls: []
   run_exports:
     weak:
-    - libsqlite >=3.54.1,<4.0a0
-  size: 1333137
-  timestamp: 1793051563198
+    - libsqlite >=3.55.0,<4.0a0
+  size: 1355311
+  timestamp: 1796702206400
 - conda: https://conda.anaconda.org/conda-forge/win-64/libzlib-1.3.2-h6590445_4.conda
   sha256: 49fabae8c6e54e79121eebd0e627f564c6680ae7b7c8bf8c49a604f3002a8a42
   md5: 8ac6533c1bc11ffeb68c4d821b2ff8c9
@@ -1300,44 +1300,43 @@ packages:
   run_exports: {}
   size: 694692
   timestamp: 1756385147981
-- conda: https://conda.anaconda.org/conda-forge/win-64/vc-14.5-h17caf24_45.conda
-  sha256: e83597d881e95543a990396fb619a622c722f05e1e3c3371d248c74950659233
-  md5: f3789be3cf3d9001ab367af9796e3536
+- conda: https://conda.anaconda.org/conda-forge/win-64/vc-14.5-h17caf24_46.conda
+  sha256: 791a1c2304b9bf130e83e9a2bf623271453d4d1ad3add64aeef573cca9664245
+  md5: 27d9610abc5e8d10949e49a1bf44aaaf
   depends:
   - vc14_runtime >=14.52.37029
   license: BSD-3-Clause
-  license_family: BSD
   purls: []
   run_exports: {}
-  size: 18381
-  timestamp: 1795588154392
-- conda: https://conda.anaconda.org/conda-forge/win-64/vc14_runtime-14.52.37029-hfcedb63_45.conda
-  sha256: fc56758530ae98573f0caf9a1270a4e2c77f3c53a2662bac5a6ccd0998f5c94b
-  md5: 8cb05bbd5cc17baa32ea8f470bfd3a82
+  size: 18571
+  timestamp: 1796652449493
+- conda: https://conda.anaconda.org/conda-forge/win-64/vc14_runtime-14.52.37029-h0e191be_46.conda
+  sha256: 8291fefd950b3cab8770327ce3db243bb9c6cbe9a4fb9e635dd260bb2bb514d7
+  md5: ce61e3f8276934f754a24acde106c2e2
   depends:
-  - vcomp14 ==14.52.37029 h54d7a3b_45
+  - vcomp14 ==14.52.37029 h54d7a3b_46
   - ucrt >=10.0.20348.0
   constrains:
-  - vs2015_runtime 14.52.37029.* *_45
+  - vs2015_runtime 14.52.37029.* *_46
   license: LicenseRef-MicrosoftVisualCpp2015-2022Runtime
   purls: []
   run_exports: {}
-  size: 836810
-  timestamp: 1795588154392
-- conda: https://conda.anaconda.org/conda-forge/win-64/vcomp14-14.52.37029-h54d7a3b_45.conda
-  sha256: 8307d1893da5f6b56bac3c8068e775c08875f3569a97ab9219d33eb3c4015d36
-  md5: 5ceb5f8cf8403a5dfd3788cbda700d5f
+  size: 836967
+  timestamp: 1796652449493
+- conda: https://conda.anaconda.org/conda-forge/win-64/vcomp14-14.52.37029-h54d7a3b_46.conda
+  sha256: a4f93f374563607c7411bd1538e49bcfee42f82fb07bfd7891cb692937aafff8
+  md5: edcb60da10393abf21ec1e0f215615d7
   depends:
   - ucrt >=10.0.20348.0
   constrains:
-  - vs2015_runtime 14.52.37029.* *_45
+  - vs2015_runtime 14.52.37029.* *_46
   license: LicenseRef-MicrosoftVisualCpp2015-2022Runtime
   purls: []
   run_exports:
     strong:
     - vcomp14 >=14.52.37029
-  size: 166858
-  timestamp: 1795588154392
+  size: 167036
+  timestamp: 1796652449493
 - conda: https://conda.anaconda.org/conda-forge/win-64/zstd-1.6.0-h49982e4_0.conda
   sha256: 695ba7625e42c1daf7d8bc1182ffa323c3792c56bda054bf29a2a4536b40b039
   md5: 2f901be419f3acb52116ad17469c9682
@@ -1432,19 +1431,19 @@ packages:
   run_exports: {}
   size: 51601
   timestamp: 1795751017630
-- conda: https://conda.anaconda.org/conda-forge/win-arm64/libsqlite-3.54.1-h8de43fd_101.conda
-  sha256: 85852a1316392b52aa77e285578270eef36e900c19ae2665454c4ef286ad4cce
-  md5: 1dd3be1c63802984f416b9c643cccb75
+- conda: https://conda.anaconda.org/conda-forge/win-arm64/libsqlite-3.55.0-hfe67d40_100.conda
+  sha256: 313659cac55f01810f491b60231f168bd51a7b5abc1325f7fa530677f6ebf93f
+  md5: 9e1f69eb087d5604eb65e22df6fc4bbe
   depends:
   - vc >=14.3,<15
-  - vc14_runtime >=14.44.35208
+  - vc14_runtime >=14.44.35211
   license: blessing
   purls: []
   run_exports:
     weak:
-    - libsqlite >=3.54.1,<4.0a0
-  size: 1122230
-  timestamp: 1793051557911
+    - libsqlite >=3.55.0,<4.0a0
+  size: 1140224
+  timestamp: 1796702202435
 - conda: https://conda.anaconda.org/conda-forge/win-arm64/libzlib-1.3.2-h0bb01de_4.conda
   sha256: ecc4bc36be95b5ba9a162e42619378c409106bc75aebdf1908cf21dc75a6fa99
   md5: 6702cb65e12c10c3bdd17082482d318f
@@ -1519,37 +1518,36 @@ packages:
     - tk >=8.6.13,<8.7.0a0
   size: 3373425
   timestamp: 1787272844365
-- conda: https://conda.anaconda.org/conda-forge/win-arm64/vc-14.5-h6c818e4_45.conda
-  sha256: 0066c9294586235d2cba1aa5429818bf47e7411bf12f6f3b1b4a3075032fd142
-  md5: d193a569da12f8c00a35639587eede95
+- conda: https://conda.anaconda.org/conda-forge/win-arm64/vc-14.5-h6c818e4_46.conda
+  sha256: 6cb3321febb312196ca63c3d1a29344c0cea12c5bc6cb75a0378d55538fa8fa2
+  md5: 5d0282a2c3e19ddccf97f1f48b45603b
   depends:
   - vc14_runtime >=14.52.37029
   license: BSD-3-Clause
-  license_family: BSD
   purls: []
   run_exports: {}
-  size: 18291
-  timestamp: 1795588059073
-- conda: https://conda.anaconda.org/conda-forge/win-arm64/vc14_runtime-14.52.37029-h0c4b170_45.conda
-  sha256: f555a551c10c48e8d2220b34075d7e7092cea1d0d158574db9f395a9207ac223
-  md5: 69fa25ff739c7bd526be43a21d6019d9
+  size: 18464
+  timestamp: 1796652405131
+- conda: https://conda.anaconda.org/conda-forge/win-arm64/vc14_runtime-14.52.37029-h4411fb7_46.conda
+  sha256: 945fc8eb77badc267bc0d0d557fd5c4d57f18b659c31cfb9f55f22563c502a95
+  md5: 7224164570ba0680806d335c278e4766
   depends:
-  - vcomp14 ==14.52.37029 hfab8c92_45
+  - vcomp14 ==14.52.37029 hfab8c92_46
   license: LicenseRef-MicrosoftVisualCpp2015-2022Runtime
   purls: []
   run_exports: {}
-  size: 17968591
-  timestamp: 1795588059073
-- conda: https://conda.anaconda.org/conda-forge/win-arm64/vcomp14-14.52.37029-hfab8c92_45.conda
-  sha256: a78adc3d5bd7acf85e7ad7dd28aeb78384e90ef944afcc1352ebcab80d513fd2
-  md5: df68727becf9c0626beba443bddff738
+  size: 17968752
+  timestamp: 1796652405131
+- conda: https://conda.anaconda.org/conda-forge/win-arm64/vcomp14-14.52.37029-hfab8c92_46.conda
+  sha256: c3fe43aaaeff6cab36be148f814a6a8342470845bef418848b3e6601cee0a8df
+  md5: ef05b43d47181df5b3c64a4516177704
   license: LicenseRef-MicrosoftVisualCpp2015-2022Runtime
   purls: []
   run_exports:
     strong:
     - vcomp14 >=14.52.37029
-  size: 171073
-  timestamp: 1795588059073
+  size: 171252
+  timestamp: 1796652405131
 - conda: https://conda.anaconda.org/conda-forge/win-arm64/zstd-1.6.0-h9fc97b2_0.conda
   sha256: 733f5dda1234df02034e71148b933bfc45abeee8dfcd46194aff6c84196216e7
   md5: fbf5cbe6574c4912126c66f8782eef38
@@ -1565,7 +1563,7 @@ packages:
     - zstd >=1.6.0,<1.7.0a0
   size: 339016
   timestamp: 1795494311058
-- pypi: git+https://github.com/adbc-drivers/dev#40976abc407cd8632a057a22e1f39fe573c311c1
+- pypi: git+https://github.com/adbc-drivers/dev#3168cd1031a7d471fc0b0a3984d9d5b3b5e43d39
   name: adbc-drivers-dev
   version: '0.1'
   requires_dist:
@@ -1625,30 +1623,6 @@ packages:
   - pyarrow ; extra == 'all'
   - adbc-driver-manager ; extra == 'all'
   requires_python: '>=3.11.0'
-- pypi: https://files.pythonhosted.org/packages/12/48/86d2ae4d5a581ab9f01c2b9bcfe5e53dcd40392c2bb165e51d0401119d29/sqlglot-30.38.0-py3-none-any.whl
-  name: sqlglot
-  version: 30.38.0
-  sha256: 14821a4d618c2882fee96dd10cf96ec04b6a6acc34eba01ed83292a06b47feb1
-  requires_dist:
-  - duckdb>=0.6 ; extra == 'dev'
-  - mypy>=2.4.0 ; python_full_version >= '3.10' and extra == 'dev'
-  - mypy ; python_full_version < '3.10' and extra == 'dev'
-  - setuptools-scm>=10.2 ; extra == 'dev'
-  - pandas ; extra == 'dev'
-  - pandas-stubs ; extra == 'dev'
-  - python-dateutil ; extra == 'dev'
-  - pytz ; extra == 'dev'
-  - pdoc ; extra == 'dev'
-  - pre-commit ; extra == 'dev'
-  - ruff==0.15.6 ; extra == 'dev'
-  - types-python-dateutil ; extra == 'dev'
-  - types-pytz ; extra == 'dev'
-  - typing-extensions ; extra == 'dev'
-  - pyperf ; extra == 'dev'
-  - sqlglotc==30.38.0 ; python_full_version >= '3.10' and extra == 'c'
-  - sqlglotrs==0.13.0 ; extra == 'rs'
-  - sqlglotc==30.38.0 ; python_full_version >= '3.10' and extra == 'rs'
-  requires_python: '>=3.9'
 - pypi: https://files.pythonhosted.org/packages/1a/b2/3b613e8a32f9de30d202ae40031f4946248eb716797a3ecb4fc9d9610ef5/idna-3.21-py3-none-any.whl
   name: idna
   version: '3.21'
@@ -1700,6 +1674,30 @@ packages:
   - pyarrow ; extra == 'all'
   - adbc-driver-manager ; extra == 'all'
   requires_python: '>=3.11.0'
+- pypi: https://files.pythonhosted.org/packages/31/5b/48126d2fbeaa541ee9717200ad991feccb489b656b83ce28e4a44b01a914/sqlglot-30.39.0-py3-none-any.whl
+  name: sqlglot
+  version: 30.39.0
+  sha256: e64ceb1c7d7dc14958961bc36d307fbf1c645348701eac5287f395a0b2d5b894
+  requires_dist:
+  - duckdb>=0.6 ; extra == 'dev'
+  - mypy>=2.4.0 ; python_full_version >= '3.10' and extra == 'dev'
+  - mypy ; python_full_version < '3.10' and extra == 'dev'
+  - setuptools-scm>=10.2 ; extra == 'dev'
+  - pandas ; extra == 'dev'
+  - pandas-stubs ; extra == 'dev'
+  - python-dateutil ; extra == 'dev'
+  - pytz ; extra == 'dev'
+  - pdoc ; extra == 'dev'
+  - pre-commit ; extra == 'dev'
+  - ruff==0.15.6 ; extra == 'dev'
+  - types-python-dateutil ; extra == 'dev'
+  - types-pytz ; extra == 'dev'
+  - typing-extensions ; extra == 'dev'
+  - pyperf ; extra == 'dev'
+  - sqlglotc==30.39.0 ; python_full_version >= '3.10' and extra == 'c'
+  - sqlglotrs==0.13.0 ; extra == 'rs'
+  - sqlglotc==30.39.0 ; python_full_version >= '3.10' and extra == 'rs'
+  requires_python: '>=3.9'
 - pypi: https://files.pythonhosted.org/packages/3b/e7/fc53dfd2f9469cce9be9c58385bdcdb5087e790c135c9dadd4cc8401bb3d/platformdirs-4.14.9-py3-none-any.whl
   name: platformdirs
   version: 4.14.9

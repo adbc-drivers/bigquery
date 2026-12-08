@@ -1954,6 +1954,7 @@ func TestAuthTypeConsolidation(t *testing.T) {
 
 type BigQueryTestSuite struct {
 	suite.Suite
+
 	project string
 	dataset string
 	mem     *memory.CheckedAllocator
