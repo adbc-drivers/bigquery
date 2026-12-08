@@ -146,8 +146,7 @@ func newRecordReader(ctx context.Context, logger *slog.Logger, client *bigquery.
 
 	defer func() {
 		if err != nil {
-			close(ch)
-			cancelFn()
+			cleanupRecordReader(cancelFn, group, ch)
 		}
 	}()
 
@@ -175,6 +174,15 @@ func newRecordReader(ctx context.Context, logger *slog.Logger, client *bigquery.
 	rdr.setError(group.Wait())
 	defer close(ch)
 	return rdr, totalRows, nil
+}
+
+func cleanupRecordReader(cancelFn context.CancelFunc, group *errgroup.Group, ch chan arrow.RecordBatch) {
+	cancelFn()
+	_ = group.Wait()
+	close(ch)
+	for rec := range ch {
+		rec.Release()
+	}
 }
 
 func (r *reader) Retain() {
