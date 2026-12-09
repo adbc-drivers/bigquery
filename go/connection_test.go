@@ -313,9 +313,7 @@ func makeTestServiceAccountJSON(t *testing.T) string {
 
 func newTestConnection(authType string) *connectionImpl {
 	return &connectionImpl{
-		ConnectionImplBase: driverbase.ConnectionImplBase{
-			Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
-		},
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
 		catalog:  "test-project",
 		authType: authType,
 	}
