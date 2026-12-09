@@ -854,6 +854,8 @@ namespace AdbcDrivers.BigQuery.Tests
         [InlineData(BigQueryParameters.MaximumRetryAttempts, "abc")]
         [InlineData(BigQueryParameters.ProxyPort, "not-a-port")]
         [InlineData(BigQueryParameters.UniverseDomain, "untrusted.example.com")]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "attacker.example.com:8080")]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, "127.0.0.1:8081")]
         public void Constructor_WhenValidationFails_DisposesBaseActivitySourceAndSkipsFileListener(string paramKey, string invalidValue)
         {
             string traceDir = Path.Combine(Path.GetTempPath(), "adbc-bq-dispose-test-" + Guid.NewGuid().ToString("N"));
@@ -1279,6 +1281,216 @@ namespace AdbcDrivers.BigQuery.Tests
 
             AdbcException ex = Assert.Throws<AdbcException>(() => connection.SetOption(AdbcOptions.Connection.Autocommit, "invalid"));
             Assert.Equal(AdbcStatusCode.InvalidArgument, ex.Status);
+        }
+
+        #endregion
+
+        #region Test Endpoint Validation Tests
+
+        [Theory]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "127.0.0.1:8080")]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "127.0.0.1")]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "127.0.0.2:9090")]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "localhost:8080")]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "LOCALHOST:80")]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "localhost")]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "[::1]:8080")]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "[::1]")]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, "127.0.0.1:8081")]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, "127.0.0.1")]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, "localhost:8081")]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, "[::1]:8081")]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, "[::1]")]
+        public void Constructor_ValidLoopbackTestEndpointWithMockAuth_Succeeds(string parameterName, string endpoint)
+        {
+            var props = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "test-project",
+                [parameterName] = endpoint,
+            };
+
+            using var connection = new BigQueryConnection(props);
+
+            if (parameterName == BigQueryParameters.TestRestEndpoint)
+            {
+                Assert.Equal(endpoint, connection.TestRestEndpoint);
+                Assert.Null(connection.TestStorageEndpoint);
+            }
+            else
+            {
+                Assert.Equal(endpoint, connection.TestStorageEndpoint);
+                Assert.Null(connection.TestRestEndpoint);
+            }
+        }
+
+        [Fact]
+        public void Constructor_ValidLoopbackTestEndpointsWithUppercaseMockAuth_Succeeds()
+        {
+            var props = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = "MOCK",
+                [BigQueryParameters.ProjectId] = "test-project",
+                [BigQueryParameters.TestRestEndpoint] = "127.0.0.1:8080",
+                [BigQueryParameters.TestStorageEndpoint] = "localhost:8081",
+            };
+
+            using var connection = new BigQueryConnection(props);
+
+            Assert.Equal("127.0.0.1:8080", connection.TestRestEndpoint);
+            Assert.Equal("localhost:8081", connection.TestStorageEndpoint);
+        }
+
+        [Theory]
+        [InlineData(BigQueryParameters.TestRestEndpoint)]
+        [InlineData(BigQueryParameters.TestStorageEndpoint)]
+        public void Constructor_EmptyTestEndpoint_TreatedAsUnset(string parameterName)
+        {
+            var props = CreateBaseProperties();
+            props[parameterName] = string.Empty;
+
+            using var connection = new BigQueryConnection(props);
+
+            Assert.Null(connection.TestRestEndpoint);
+            Assert.Null(connection.TestStorageEndpoint);
+        }
+
+        public static IEnumerable<object[]> InvalidTestEndpoints()
+        {
+            string[] badEndpoints =
+            {
+                "   ",
+                "attacker.example.com:8080",
+                "attacker.example.com",
+                "169.254.169.254:80",
+                "10.0.0.1:8080",
+                "0.0.0.0:8080",
+                "[::]:8080",
+                "[::ffff:127.0.0.1]:8080",
+                "[::ffff:7f00:1]:8080",
+                "[0:0:0:0:0:0:0:1]:8080",
+                "localhost.attacker.com:8080",
+                "localhost.:8080",
+                "127.0.0.1.nip.io:8080",
+                "http://127.0.0.1:8080",
+                "https://localhost:8080",
+                "user:pass@127.0.0.1:8080",
+                "127.0.0.1@attacker.com:8080",
+                "127.0.0.1:8080/path",
+                "127.0.0.1:8080?q=1",
+                "127.0.0.1:8080#frag",
+                "localhost\\@attacker.com",
+                "[::1%25eth0]:8080",
+                " 127.0.0.1:8080",
+                "127.0.0.1:8080\r\n",
+                "2130706433:8080",
+                "0x7f000001:8080",
+                "0177.0.0.1:8080",
+                "127.1:8080",
+                "::1",
+                "[127.0.0.1]:8080",
+                "[localhost]:8080",
+                "127.0.0.1:",
+                ":8080",
+                "127.0.0.1:0",
+                "127.0.0.1:080",
+                "127.0.0.1:65536",
+                "127.0.0.1:abc",
+                "[::1]extra",
+                "[::1]:8080:9090",
+            };
+
+            foreach (string endpoint in badEndpoints)
+            {
+                yield return new object[] { BigQueryParameters.TestRestEndpoint, endpoint };
+                yield return new object[] { BigQueryParameters.TestStorageEndpoint, endpoint };
+            }
+        }
+
+        [Theory]
+        [MemberData(nameof(InvalidTestEndpoints))]
+        public void Constructor_InvalidOrNonLoopbackTestEndpoint_ThrowsArgumentException(string parameterName, string endpoint)
+        {
+            var props = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "test-project",
+                [parameterName] = endpoint,
+            };
+
+            ArgumentException ex = Assert.Throws<ArgumentException>(() => new BigQueryConnection(props));
+            Assert.Contains(parameterName, ex.Message);
+        }
+
+        [Theory]
+        [InlineData(BigQueryParameters.TestRestEndpoint, BigQueryConstants.ServiceAccountAuthenticationType)]
+        [InlineData(BigQueryParameters.TestRestEndpoint, BigQueryConstants.UserAuthenticationType)]
+        [InlineData(BigQueryParameters.TestRestEndpoint, BigQueryConstants.EntraIdAuthenticationType)]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "")]
+        [InlineData(BigQueryParameters.TestRestEndpoint, null)]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, BigQueryConstants.ServiceAccountAuthenticationType)]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, BigQueryConstants.UserAuthenticationType)]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, BigQueryConstants.EntraIdAuthenticationType)]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, "")]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, null)]
+        public void Constructor_TestEndpointWithNonMockAuth_ThrowsArgumentException(string parameterName, string? authType)
+        {
+            var props = new Dictionary<string, string>
+            {
+                [BigQueryParameters.ProjectId] = "test-project",
+                [parameterName] = "127.0.0.1:8080",
+            };
+
+            if (authType != null)
+            {
+                props[BigQueryParameters.AuthenticationType] = authType;
+            }
+
+            ArgumentException ex = Assert.Throws<ArgumentException>(() => new BigQueryConnection(props));
+            Assert.Contains(parameterName, ex.Message);
+            Assert.Contains(BigQueryConstants.MockAuthenticationType, ex.Message);
+        }
+
+        [Theory]
+        [InlineData(BigQueryParameters.TestRestEndpoint)]
+        [InlineData(BigQueryParameters.TestStorageEndpoint)]
+        public void Open_WhenAuthTypeChangedFromMockWithTestEndpoint_ThrowsArgumentException(string parameterName)
+        {
+            var props = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "test-project",
+                [parameterName] = "127.0.0.1:8080",
+            };
+
+            using var connection = new BigQueryConnection(props);
+            GetPropertiesDictionary(connection)[BigQueryParameters.AuthenticationType] = BigQueryConstants.ServiceAccountAuthenticationType;
+
+            ArgumentException ex = Assert.Throws<ArgumentException>(() => connection.Open());
+            Assert.Contains(parameterName, ex.Message);
+            Assert.Contains(BigQueryConstants.MockAuthenticationType, ex.Message);
+            Assert.Null(connection.Client);
+        }
+
+        [Theory]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "attacker.example.com:8080")]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, "attacker.example.com:8081")]
+        public void DatabaseConnect_NonLoopbackTestEndpointOverride_ThrowsArgumentException(string parameterName, string endpoint)
+        {
+            var dbProperties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "test-project",
+            };
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(dbProperties);
+
+            ArgumentException ex = Assert.Throws<ArgumentException>(() => database.Connect(new Dictionary<string, string>
+            {
+                [parameterName] = endpoint,
+            }));
+            Assert.Contains(parameterName, ex.Message);
         }
 
         #endregion
