@@ -125,14 +125,13 @@ func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error
 		return d.authType, nil
 	case OptionAuthCredentialsType:
 		return string(d.credentialsType), nil
-	case OptionAuthCredentials:
-		return d.credentials, nil
+	case OptionAuthCredentials, OptionAuthClientSecret, OptionAuthRefreshToken:
+		return "", adbc.Error{
+			Code: adbc.StatusNotFound,
+			Msg:  fmt.Sprintf("[bq] option '%s' is write-only", key),
+		}
 	case OptionAuthClientID:
 		return d.clientID, nil
-	case OptionAuthClientSecret:
-		return d.clientSecret, nil
-	case OptionAuthRefreshToken:
-		return d.refreshToken, nil
 	case OptionAuthQuotaProject:
 		return d.quotaProject, nil
 	case OptionLocation:

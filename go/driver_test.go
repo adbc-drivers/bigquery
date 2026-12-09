@@ -2728,10 +2728,7 @@ func (suite *BigQueryTests) TestOldOptionNames() {
 
 	for _, o := range []opt{
 		{k: "adbc.bigquery.sql.auth_type", v: "adbc.bigquery.sql.auth_type.anonymous", a: new("anonymous")},
-		{k: "adbc.bigquery.sql.auth_credentials", v: "credentials"},
 		{k: "adbc.bigquery.sql.auth.client_id", v: "client"},
-		{k: "adbc.bigquery.sql.auth.client_secret", v: "secret"},
-		{k: "adbc.bigquery.sql.auth.refresh_token", v: "token"},
 		{k: "adbc.bigquery.sql.auth.quota_project", v: "quota"},
 		{k: "adbc.bigquery.sql.impersonate.lifetime", v: "1800s", a: new("30m0s")},
 	} {
@@ -2748,6 +2745,20 @@ func (suite *BigQueryTests) TestOldOptionNames() {
 	}
 
 	for _, o := range []opt{
+		{k: "adbc.bigquery.sql.auth_credentials", v: "credentials"},
+		{k: "adbc.bigquery.sql.auth.client_secret", v: "secret"},
+		{k: "adbc.bigquery.sql.auth.refresh_token", v: "token"},
+	} {
+		suite.Run("connection/writeonly/"+o.k, func() {
+			suite.NoError(cnxnGS.SetOption(ctx, o.k, o.v))
+			_, err := cnxnGS.GetOption(ctx, o.k)
+			var adbcErr adbc.Error
+			suite.Require().ErrorAs(err, &adbcErr)
+			suite.Equal(adbc.StatusNotFound, adbcErr.Code)
+		})
+	}
+
+	for _, o := range []opt{
 		{k: "adbc.bigquery.sql.project_id", a: new(suite.Quirks.catalogName)},
 		{k: "adbc.bigquery.sql.dataset_id", a: new(suite.Quirks.schemaName)},
 	} {
@@ -2755,6 +2766,10 @@ func (suite *BigQueryTests) TestOldOptionNames() {
 			v, err := cnxnGS.GetOption(ctx, o.k)
 			suite.NoError(err)
 			suite.Equal(*o.a, v)
+
+			stmtVal, err := stmtGS.GetOption(ctx, o.k)
+			suite.NoError(err)
+			suite.Equal(*o.a, stmtVal)
 		})
 	}
 
@@ -2765,10 +2780,7 @@ func (suite *BigQueryTests) TestOldOptionNames() {
 
 	for _, o := range []opt{
 		{k: "adbc.bigquery.sql.auth_type", v: "adbc.bigquery.sql.auth_type.anonymous", a: new("anonymous")},
-		{k: "adbc.bigquery.sql.auth_credentials", v: "credentials"},
 		{k: "adbc.bigquery.sql.auth.client_id", v: "client"},
-		{k: "adbc.bigquery.sql.auth.client_secret", v: "secret"},
-		{k: "adbc.bigquery.sql.auth.refresh_token", v: "token"},
 		{k: "adbc.bigquery.sql.auth.quota_project", v: "quota"},
 		{k: "adbc.bigquery.sql.location", v: "US"},
 		{k: "adbc.bigquery.sql.project_id", v: "project"},
@@ -2786,6 +2798,20 @@ func (suite *BigQueryTests) TestOldOptionNames() {
 				expected = *o.a
 			}
 			suite.Equal(expected, v)
+		})
+	}
+
+	for _, o := range []opt{
+		{k: "adbc.bigquery.sql.auth_credentials", v: "credentials"},
+		{k: "adbc.bigquery.sql.auth.client_secret", v: "secret"},
+		{k: "adbc.bigquery.sql.auth.refresh_token", v: "token"},
+	} {
+		suite.Run("database/writeonly/"+o.k, func() {
+			suite.NoError(dbGS.SetOption(ctx, o.k, o.v))
+			_, err := dbGS.GetOption(ctx, o.k)
+			var adbcErr adbc.Error
+			suite.Require().ErrorAs(err, &adbcErr)
+			suite.Equal(adbc.StatusNotFound, adbcErr.Code)
 		})
 	}
 }
