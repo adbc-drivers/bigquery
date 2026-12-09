@@ -93,13 +93,15 @@ namespace AdbcDrivers.BigQuery
 
         /// <summary>
         /// Overrides the BigQuery REST API endpoint for testing (e.g. "localhost:1234").
-        /// Connects over plain HTTP without TLS. Not for production use.
+        /// Connects over plain HTTP without TLS. Restricted to loopback hosts and mock authentication.
+        /// Not for production use.
         /// </summary>
         public const string TestRestEndpoint = "adbc.bigquery.test.rest_endpoint";
 
         /// <summary>
         /// Overrides the BigQuery Storage gRPC API endpoint for testing (e.g. "localhost:1235").
-        /// Connects over plain HTTP/2 without TLS. Not for production use.
+        /// Connects over plain HTTP/2 without TLS. Restricted to loopback hosts and mock authentication.
+        /// Not for production use.
         /// </summary>
         public const string TestStorageEndpoint = "adbc.bigquery.test.storage_endpoint";
 

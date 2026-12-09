@@ -28,6 +28,7 @@ using System.Globalization;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Net.Sockets;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -163,9 +164,19 @@ namespace AdbcDrivers.BigQuery
                     throw new ArgumentException($"The value '{sClientTimeout}' for parameter '{BigQueryParameters.ClientTimeout}' is not a valid positive integer.");
                 }
 
+                if (this.properties.TryGetValue(BigQueryParameters.TestRestEndpoint, out string? restEndpoint) &&
+                    !string.IsNullOrEmpty(restEndpoint))
+                {
+                    ValidateTestEndpoint(restEndpoint, BigQueryParameters.TestRestEndpoint);
+                    ValidateMockAuthForTestEndpoint(BigQueryParameters.TestRestEndpoint);
+                    TestRestEndpoint = restEndpoint;
+                }
+
                 if (this.properties.TryGetValue(BigQueryParameters.TestStorageEndpoint, out string? storageEndpoint) &&
                     !string.IsNullOrEmpty(storageEndpoint))
                 {
+                    ValidateTestEndpoint(storageEndpoint, BigQueryParameters.TestStorageEndpoint);
+                    ValidateMockAuthForTestEndpoint(BigQueryParameters.TestStorageEndpoint);
                     TestStorageEndpoint = storageEndpoint;
                 }
 
@@ -267,6 +278,8 @@ namespace AdbcDrivers.BigQuery
         internal TimeSpan? ClientTimeout { get; private set; }
 
         internal bool IncludePublicProjectIds { get; private set; } = false;
+
+        internal string? TestRestEndpoint { get; private set; }
 
         internal string? TestStorageEndpoint { get; private set; }
 
@@ -508,6 +521,16 @@ namespace AdbcDrivers.BigQuery
                     }
                 }
 
+                if (TestRestEndpoint != null)
+                {
+                    ValidateMockAuthForTestEndpoint(BigQueryParameters.TestRestEndpoint);
+                }
+
+                if (TestStorageEndpoint != null)
+                {
+                    ValidateMockAuthForTestEndpoint(BigQueryParameters.TestStorageEndpoint);
+                }
+
                 SetCredential();
 
                 // When a billing/quota project is supplied explicitly, clear any quota project that may
@@ -528,10 +551,9 @@ namespace AdbcDrivers.BigQuery
 
                 bigQueryClientBuilder.ProjectId = !string.IsNullOrEmpty(billingProjectId) ? billingProjectId : projectId;
 
-                if (this.properties.TryGetValue(BigQueryParameters.TestRestEndpoint, out string? testRestEndpoint) &&
-                    !string.IsNullOrEmpty(testRestEndpoint))
+                if (!string.IsNullOrEmpty(TestRestEndpoint))
                 {
-                    bigQueryClientBuilder.BaseUri = $"http://{testRestEndpoint}/bigquery/v2/";
+                    bigQueryClientBuilder.BaseUri = $"http://{TestRestEndpoint}/bigquery/v2/";
                 }
                 else if (UniverseDomain != null)
                 {
@@ -2514,6 +2536,121 @@ namespace AdbcDrivers.BigQuery
             };
 
             return JsonSerializer.Serialize(requestBody);
+        }
+
+        private void ValidateMockAuthForTestEndpoint(string parameterName)
+        {
+            if (!this.properties.TryGetValue(BigQueryParameters.AuthenticationType, out string? authType) ||
+                !string.Equals(authType, BigQueryConstants.MockAuthenticationType, StringComparison.OrdinalIgnoreCase))
+            {
+                throw new ArgumentException(
+                    $"The '{parameterName}' parameter can only be used when '{BigQueryParameters.AuthenticationType}' is '{BigQueryConstants.MockAuthenticationType}'.");
+            }
+        }
+
+        internal static void ValidateTestEndpoint(string endpoint, string parameterName)
+        {
+            if (string.IsNullOrWhiteSpace(endpoint))
+            {
+                throw new ArgumentException($"The value '{endpoint}' for parameter '{parameterName}' is not a valid loopback endpoint (expected 'localhost[:port]', '127.0.0.1[:port]', or '[::1][:port]').");
+            }
+
+            foreach (char c in endpoint)
+            {
+                if (char.IsWhiteSpace(c) || char.IsControl(c) ||
+                    c == '/' || c == '\\' || c == '?' || c == '#' || c == '@' || c == '%')
+                {
+                    throw new ArgumentException($"The value '{endpoint}' for parameter '{parameterName}' is not a valid loopback endpoint (expected 'localhost[:port]', '127.0.0.1[:port]', or '[::1][:port]').");
+                }
+            }
+
+            string host;
+            string? portPart = null;
+            bool isBracketedIpv6 = false;
+
+            if (endpoint[0] == '[')
+            {
+                isBracketedIpv6 = true;
+                int closeBracket = endpoint.IndexOf(']');
+                if (closeBracket <= 1)
+                {
+                    throw new ArgumentException($"The value '{endpoint}' for parameter '{parameterName}' is not a valid loopback endpoint (expected 'localhost[:port]', '127.0.0.1[:port]', or '[::1][:port]').");
+                }
+
+                host = endpoint.Substring(1, closeBracket - 1);
+                int afterBracket = closeBracket + 1;
+                if (afterBracket < endpoint.Length)
+                {
+                    if (endpoint[afterBracket] != ':' || afterBracket + 1 >= endpoint.Length)
+                    {
+                        throw new ArgumentException($"The value '{endpoint}' for parameter '{parameterName}' is not a valid loopback endpoint (expected 'localhost[:port]', '127.0.0.1[:port]', or '[::1][:port]').");
+                    }
+
+                    portPart = endpoint.Substring(afterBracket + 1);
+                }
+            }
+            else
+            {
+                if (endpoint.IndexOf('[') >= 0 || endpoint.IndexOf(']') >= 0)
+                {
+                    throw new ArgumentException($"The value '{endpoint}' for parameter '{parameterName}' is not a valid loopback endpoint (expected 'localhost[:port]', '127.0.0.1[:port]', or '[::1][:port]').");
+                }
+
+                int colonIndex = endpoint.IndexOf(':');
+                if (colonIndex >= 0)
+                {
+                    if (colonIndex == 0 || colonIndex == endpoint.Length - 1 || endpoint.IndexOf(':', colonIndex + 1) >= 0)
+                    {
+                        throw new ArgumentException($"The value '{endpoint}' for parameter '{parameterName}' is not a valid loopback endpoint (expected 'localhost[:port]', '127.0.0.1[:port]', or '[::1][:port]').");
+                    }
+
+                    host = endpoint.Substring(0, colonIndex);
+                    portPart = endpoint.Substring(colonIndex + 1);
+                }
+                else
+                {
+                    host = endpoint;
+                }
+            }
+
+            if (portPart != null)
+            {
+                if (portPart.Length == 0 || portPart[0] == '0' ||
+                    !portPart.All(c => c >= '0' && c <= '9') ||
+                    !int.TryParse(portPart, NumberStyles.None, CultureInfo.InvariantCulture, out int port) ||
+                    port < 1 || port > 65535)
+                {
+                    throw new ArgumentException($"The value '{endpoint}' for parameter '{parameterName}' does not have a valid port (1-65535).");
+                }
+            }
+
+            if (isBracketedIpv6)
+            {
+                if (!IPAddress.TryParse(host, out IPAddress? ipv6) ||
+                    ipv6.AddressFamily != AddressFamily.InterNetworkV6 ||
+                    !ipv6.Equals(IPAddress.IPv6Loopback) ||
+                    !ipv6.ToString().Equals(host, StringComparison.Ordinal))
+                {
+                    throw new ArgumentException($"The value '{endpoint}' for parameter '{parameterName}' must target a loopback host ('localhost', '127.0.0.1', or '[::1]').");
+                }
+
+                return;
+            }
+
+            if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
+            if (IPAddress.TryParse(host, out IPAddress? ipv4) &&
+                ipv4.AddressFamily == AddressFamily.InterNetwork &&
+                IPAddress.IsLoopback(ipv4) &&
+                ipv4.ToString().Equals(host, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            throw new ArgumentException($"The value '{endpoint}' for parameter '{parameterName}' must target a loopback host ('localhost', '127.0.0.1', or '[::1]').");
         }
 
         enum XdbcDataType
