@@ -15,10 +15,19 @@
 package bigquery
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -518,4 +527,205 @@ func TestStatementGetOptionDelegatesWriteOnlyAuthOptions(t *testing.T) {
 		require.NoError(t, err, "key=%s", key)
 		require.Equal(t, want, got, "key=%s", key)
 	}
+}
+
+func TestNewClientCredentialFileErrorsAndDebugLogs(t *testing.T) {
+	const (
+		inlineJSONMarker = "inline-json-marker"
+		multilineMarker  = "multiline-marker"
+		shortTokenMarker = "short-access-token-sentinel"
+		longBlobMarker   = "long-blob-marker"
+	)
+	inlineJSON := `{"type":"service_account","private_key":"` + inlineJSONMarker + `"}`
+	multilineCred := "first-line\n" + multilineMarker
+	longBlob := strings.Repeat("a", 300) + longBlobMarker
+	missingPath := filepath.Join(t.TempDir(), "missing-cred.json")
+
+	emptyFile := filepath.Join(t.TempDir(), "empty-cred.json")
+	require.NoError(t, os.WriteFile(emptyFile, nil, 0o600))
+
+	whitespaceFile := filepath.Join(t.TempDir(), "whitespace-cred.json")
+	require.NoError(t, os.WriteFile(whitespaceFile, []byte(" \t\n "), 0o600))
+
+	invalidJSONFile := filepath.Join(t.TempDir(), "invalid-json.json")
+	require.NoError(t, os.WriteFile(invalidJSONFile, []byte(`not-json`), 0o600))
+
+	cases := []struct {
+		name            string
+		authType        string
+		credentials     string
+		credentialsType option.CredentialsType
+		wantErrSubs     []string
+		forbidden       string
+	}{
+		{
+			name:        "empty file path with auto-detected credential type",
+			authType:    OptionValueAuthTypeJSONCredentialFile,
+			credentials: "",
+			wantErrSubs: []string{"`bigquery.auth.credentials` parameter is empty"},
+		},
+		{
+			name:            "empty file path with explicit credential type",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     "",
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"`bigquery.auth.credentials` parameter is empty"},
+		},
+		{
+			name:            "empty JSON string with explicit credential type",
+			authType:        OptionValueAuthTypeJSONCredentialString,
+			credentials:     "   ",
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"`bigquery.auth.credentials` parameter is empty"},
+		},
+		{
+			name:        "inline JSON with auto-detected credential type",
+			authType:    OptionValueAuthTypeJSONCredentialFile,
+			credentials: inlineJSON,
+			wantErrSubs: []string{"credential file path appears to be inline JSON"},
+			forbidden:   inlineJSONMarker,
+		},
+		{
+			name:            "inline JSON with explicit credential type",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     inlineJSON,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"credential file path appears to be inline JSON"},
+			forbidden:       inlineJSONMarker,
+		},
+		{
+			name:            "carriage return path gets single-line path advice",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     "C:\\keys\\sa.json\r",
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"credential file path must be a single-line file path"},
+			forbidden:       "sa.json",
+		},
+		{
+			name:            "multiline credentials with explicit credential type",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     multilineCred,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"credential file path must be a single-line file path"},
+			forbidden:       multilineMarker,
+		},
+		{
+			name:            "short single-line token omits value from read error",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     shortTokenMarker,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"failed to read credential file:"},
+			forbidden:       shortTokenMarker,
+		},
+		{
+			name:            "long single-line value omits value from read error",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     longBlob,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"failed to read credential file:"},
+			forbidden:       longBlobMarker,
+		},
+		{
+			name:        "missing path omits path and retains OS diagnostic",
+			authType:    OptionValueAuthTypeJSONCredentialFile,
+			credentials: missingPath,
+			wantErrSubs: []string{"failed to read credential file:"},
+			forbidden:   "missing-cred.json",
+		},
+		{
+			name:            "missing path with explicit credential type omits path",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     missingPath,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"failed to read credential file:"},
+			forbidden:       "missing-cred.json",
+		},
+		{
+			name:            "empty file with explicit credential type",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     emptyFile,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"credential file is empty"},
+			forbidden:       "empty-cred.json",
+		},
+		{
+			name:            "whitespace-only file with explicit credential type",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     whitespaceFile,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"credential file is empty"},
+			forbidden:       "whitespace-cred.json",
+		},
+		{
+			name:        "invalid JSON file with auto-detected credential type",
+			authType:    OptionValueAuthTypeJSONCredentialFile,
+			credentials: invalidJSONFile,
+			wantErrSubs: []string{"failed to detect credential type from file", "invalid-json.json"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{
+				Level: slog.LevelDebug,
+			}))
+			c := &connectionImpl{
+				Logger:          logger,
+				catalog:         "test-project",
+				authType:        tc.authType,
+				credentialsType: tc.credentialsType,
+				credentials:     tc.credentials,
+			}
+
+			err := c.newClient(context.Background())
+			requireStatus(t, err, adbc.StatusInvalidArgument)
+			for _, sub := range tc.wantErrSubs {
+				require.Contains(t, err.Error(), sub)
+			}
+			if tc.forbidden != "" {
+				require.NotContains(t, err.Error(), tc.forbidden)
+				require.NotContains(t, logBuf.String(), tc.forbidden)
+			}
+		})
+	}
+
+	t.Run("valid file logs file path after successful read", func(t *testing.T) {
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		require.NoError(t, err)
+		keyBytes, err := x509.MarshalPKCS8PrivateKey(key)
+		require.NoError(t, err)
+		pemKey := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyBytes})
+
+		credJSON, err := json.Marshal(map[string]string{
+			"type":         "service_account",
+			"project_id":   "test-project",
+			"client_email": "test@test-project.iam.gserviceaccount.com",
+			"private_key":  string(pemKey),
+			"token_uri":    "https://oauth2.googleapis.com/token",
+		})
+		require.NoError(t, err)
+
+		validFile := filepath.Join(t.TempDir(), "valid-sa.json")
+		require.NoError(t, os.WriteFile(validFile, credJSON, 0o600))
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{
+			Level: slog.LevelDebug,
+		}))
+		c := &connectionImpl{
+			Logger:      logger,
+			catalog:     "test-project",
+			authType:    OptionValueAuthTypeJSONCredentialFile,
+			credentials: validFile,
+		}
+
+		require.NoError(t, c.newClient(context.Background()))
+		defer testutil.CheckedClose(t, c.client)
+
+		logs := logBuf.String()
+		require.Contains(t, logs, "Using JSON credential file")
+		require.Contains(t, logs, "valid-sa.json")
+		require.Contains(t, logs, "credentialType=service_account")
+	})
 }

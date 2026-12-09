@@ -2161,10 +2161,13 @@ func TestInvalidURIDoesNotExposeSecrets(t *testing.T) {
 	const token = "private-token-sentinel"
 	for _, tc := range []struct {
 		name, uri, diagnostic string
+		forbidden             []string
 	}{
-		{"escape", "bigquery://user:" + password + "@localhost/project%zz?token=" + token, "invalid URL escape"},
-		{"port", "bigquery://user:" + password + "@localhost:bad/project?token=" + token, "invalid port"},
-		{"missing userinfo separator and host", "bigquery://user:" + password + "/project?token=" + token, "invalid port"},
+		{"escape", "bigquery://user:" + password + "@localhost/project%zz?token=" + token, "invalid URL escape", nil},
+		{"port", "bigquery://user:" + password + "@localhost:bad/project?token=" + token, "invalid port", nil},
+		{"missing userinfo separator and host", "bigquery://user:" + password + "/project?token=" + token, "invalid port", nil},
+		{"auth credentials file escape", "bigquery://localhost/project?OAuthType=1&AuthCredentials=/path/%ZZ/" + token, "invalid BigQuery URI query format: invalid URL escape", []string{"%ZZ"}},
+		{"auth credentials json escape", "bigquery://localhost/project?OAuthType=2&AuthCredentials=%7B%22k%22:%22%9G" + token + "%22%7D", "invalid BigQuery URI query format: invalid URL escape", []string{"%9G"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			drv := driver.NewDriver(memory.DefaultAllocator)
@@ -2173,6 +2176,9 @@ func TestInvalidURIDoesNotExposeSecrets(t *testing.T) {
 			assert.NotContains(t, err.Error(), password)
 			assert.NotContains(t, err.Error(), token)
 			assert.NotContains(t, err.Error(), tc.uri)
+			for _, s := range tc.forbidden {
+				assert.NotContains(t, err.Error(), s)
+			}
 			assert.Contains(t, err.Error(), tc.diagnostic)
 			var adbcErr adbc.Error
 			require.ErrorAs(t, err, &adbcErr)
@@ -2224,6 +2230,13 @@ func TestBigQueryURIParsing(t *testing.T) {
 			expectedCredentials: "/path/to/key.json",
 		},
 		{
+			name:                "service account json file with encoded percent and plus",
+			uri:                 "bigquery:///my-project-123?OAuthType=1&AuthCredentials=/path/keys%2Bbackup/%25ZZ.json",
+			expectedProjectID:   "my-project-123",
+			expectedAuthType:    driver.OptionValueAuthTypeJSONCredentialFile,
+			expectedCredentials: "/path/keys+backup/%ZZ.json",
+		},
+		{
 			name:                "service account with dataset",
 			uri:                 "bigquery:///my-project-123?OAuthType=1&AuthCredentials=/path/to/key.json&DatasetId=prod",
 			expectedProjectID:   "my-project-123",
@@ -2237,6 +2250,13 @@ func TestBigQueryURIParsing(t *testing.T) {
 			expectedProjectID:   "my-project-123",
 			expectedAuthType:    driver.OptionValueAuthTypeJSONCredentialString,
 			expectedCredentials: `{"type":"service_account"}`,
+		},
+		{
+			name:                "service account json string with encoded percent and plus",
+			uri:                 "bigquery:///my-project-123?OAuthType=2&AuthCredentials=%7B%22type%22%3A%22service_account%22%2C%22private_key%22%3A%22a%2Bb%25ZZ%2Fc%3D%3D%22%7D",
+			expectedProjectID:   "my-project-123",
+			expectedAuthType:    driver.OptionValueAuthTypeJSONCredentialString,
+			expectedCredentials: `{"type":"service_account","private_key":"a+b%ZZ/c=="}`,
 		},
 		{
 			name:                 "user oauth authentication",

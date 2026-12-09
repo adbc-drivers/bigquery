@@ -876,10 +876,35 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 	// First, establish base authentication
 	switch c.authType {
 	case OptionValueAuthTypeJSONCredentialFile:
+		if c.credentials == "" {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthCredentials),
+			}
+		}
+		if strings.HasPrefix(strings.TrimSpace(c.credentials), "{") {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  "[bq] credential file path appears to be inline JSON; use json_credential_string auth type",
+			}
+		}
+		if strings.ContainsAny(c.credentials, "\r\n") {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  "[bq] credential file path must be a single-line file path",
+			}
+		}
+		data, err := readCredentialFile(c.credentials)
+		if err != nil {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] failed to read credential file: %s", err.Error()),
+			}
+		}
 		credType := c.credentialsType
 		if credType == "" {
 			// Auto-detect credential type from the JSON file
-			detected, err := detectCredentialTypeFromFile(c.credentials)
+			detected, err := detectCredentialTypeFromJSON(data)
 			if err != nil {
 				return adbc.Error{
 					Code: adbc.StatusInvalidArgument,
@@ -890,8 +915,14 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		}
 		c.credentialsType = credType
 		c.Logger.Debug("Using JSON credential file", "file", c.credentials, "credentialType", string(credType))
-		authOptions = append(authOptions, option.WithAuthCredentialsFile(credType, c.credentials))
+		authOptions = append(authOptions, option.WithAuthCredentialsJSON(credType, data))
 	case OptionValueAuthTypeJSONCredentialString:
+		if strings.TrimSpace(c.credentials) == "" {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthCredentials),
+			}
+		}
 		credType := c.credentialsType
 		if credType == "" {
 			detected, err := detectCredentialTypeFromJSON([]byte(c.credentials))
@@ -1467,12 +1498,20 @@ func (c *connectionImpl) getAccessToken() (*bigQueryTokenResponse, error) {
 	return &tokenResponse, nil
 }
 
-func detectCredentialTypeFromFile(filename string) (option.CredentialsType, error) {
+func readCredentialFile(filename string) ([]byte, error) {
 	data, err := os.ReadFile(filename)
 	if err != nil {
-		return "", fmt.Errorf("read credential file: %w", err)
+		if pathErr, ok := errors.AsType[*os.PathError](err); ok {
+			return nil, pathErr.Err
+		}
+		return nil, err
 	}
-	return detectCredentialTypeFromJSON(data)
+	// google.golang.org/api treats an empty byte slice in WithAuthCredentialsJSON
+	// as unset and falls back to ADC, so reject empty or whitespace-only files here.
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, errors.New("credential file is empty")
+	}
+	return data, nil
 }
 
 func detectCredentialTypeFromJSON(data []byte) (option.CredentialsType, error) {
