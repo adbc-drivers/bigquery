@@ -1283,14 +1283,126 @@ namespace AdbcDrivers.BigQuery.Tests
 
         #endregion
 
+        #region Universe Domain Credential Validation Tests
+
+        [Theory]
+        [InlineData("s3nsapis.fr", false)]
+        [InlineData("googleapis.de", false)]
+        [InlineData("example.goog", true)]
+        public void SetCredential_UserAuth_RejectsNonDefaultUniverseDomain(string universeDomain, bool allowUnknown)
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.UserAuthenticationType,
+                [BigQueryParameters.ClientId] = "test-client-id",
+                [BigQueryParameters.ClientSecret] = "test-client-secret",
+                [BigQueryParameters.RefreshToken] = "test-refresh-token",
+                [BigQueryParameters.ProjectId] = "test-project",
+                [BigQueryParameters.UniverseDomain] = universeDomain,
+            };
+
+            if (allowUnknown)
+            {
+                properties[BigQueryParameters.AllowUnknownUniverseDomain] = "true";
+            }
+
+            using var connection = new BigQueryConnection(properties);
+
+            ArgumentException ex = Assert.Throws<ArgumentException>(() => connection.SetCredential());
+            Assert.Contains(BigQueryConstants.DefaultUniverseDomain, ex.Message);
+            Assert.Null(connection.Credential);
+        }
+
+        [Theory]
+        [InlineData("googleapis.com", "s3nsapis.fr")]
+        [InlineData(null, "s3nsapis.fr")]
+        [InlineData("s3nsapis.fr", "googleapis.com")]
+        [InlineData("s3nsapis.fr", null)]
+        [InlineData("googleapis.de", "s3nsapis.fr")]
+        public void SetCredential_ServiceAccount_RejectsMismatchedUniverseDomain(
+            string? jsonUniverseDomain,
+            string? configuredUniverseDomain)
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.ServiceAccountAuthenticationType,
+                [BigQueryParameters.JsonCredential] = CreateTestServiceAccountJson(
+                    universeDomain: jsonUniverseDomain,
+                    includeTokenUri: false),
+                [BigQueryParameters.ProjectId] = "test-project",
+            };
+
+            if (configuredUniverseDomain != null)
+            {
+                properties[BigQueryParameters.UniverseDomain] = configuredUniverseDomain;
+            }
+
+            using var connection = new BigQueryConnection(properties);
+
+            ArgumentException ex = Assert.Throws<ArgumentException>(() => connection.SetCredential());
+            Assert.Contains("does not match the configured universe domain", ex.Message, StringComparison.OrdinalIgnoreCase);
+            Assert.Null(connection.Credential);
+        }
+
+        [Theory]
+        [InlineData(null, null, "googleapis.com")]
+        [InlineData("googleapis.com", null, "googleapis.com")]
+        [InlineData("googleapis.com", "googleapis.com", "googleapis.com")]
+        [InlineData("s3nsapis.fr", "s3nsapis.fr", "s3nsapis.fr")]
+        [InlineData("s3nsapis.fr", "S3NSAPIS.FR", "s3nsapis.fr")]
+        public void SetCredential_ServiceAccount_AcceptsMatchingUniverseDomain(
+            string? jsonUniverseDomain,
+            string? configuredUniverseDomain,
+            string expectedUniverseDomain)
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.ServiceAccountAuthenticationType,
+                [BigQueryParameters.JsonCredential] = CreateTestServiceAccountJson(universeDomain: jsonUniverseDomain),
+                [BigQueryParameters.ProjectId] = "test-project",
+                [BigQueryParameters.Scopes] = "https://www.googleapis.com/auth/bigquery",
+            };
+
+            if (configuredUniverseDomain != null)
+            {
+                properties[BigQueryParameters.UniverseDomain] = configuredUniverseDomain;
+            }
+
+            using var connection = new BigQueryConnection(properties);
+            connection.SetCredential();
+
+            Assert.NotNull(connection.Credential);
+            Assert.Equal(expectedUniverseDomain, connection.Credential!.GetUniverseDomain(), StringComparer.OrdinalIgnoreCase);
+        }
+
+        [Fact]
+        public void SetCredential_MockAuth_AppliesConfiguredUniverseDomain()
+        {
+            var properties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "test-project",
+                [BigQueryParameters.UniverseDomain] = "s3nsapis.fr",
+            };
+
+            using var connection = new BigQueryConnection(properties);
+            connection.SetCredential();
+
+            Assert.NotNull(connection.Credential);
+            Assert.Equal("s3nsapis.fr", connection.Credential!.GetUniverseDomain());
+        }
+
+        #endregion
+
         #region Helper Methods
 
         private static readonly Lazy<string> s_testRsaPrivateKeyPem = new Lazy<string>(GenerateEphemeralPkcs8Pem);
 
-        private static string CreateTestServiceAccountJson(
+        internal static string CreateTestServiceAccountJson(
             string? universeDomain = null,
             string? tokenUri = null,
-            bool includeTokenUri = true)
+            bool includeTokenUri = true,
+            string? quotaProjectId = null)
         {
             string effectiveUniverse = universeDomain ?? BigQueryConstants.DefaultUniverseDomain;
             var payload = new Dictionary<string, string>
@@ -1311,6 +1423,11 @@ namespace AdbcDrivers.BigQuery.Tests
             if (universeDomain != null)
             {
                 payload["universe_domain"] = universeDomain;
+            }
+
+            if (quotaProjectId != null)
+            {
+                payload["quota_project_id"] = quotaProjectId;
             }
 
             return JsonSerializer.Serialize(payload);
