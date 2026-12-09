@@ -184,6 +184,11 @@ namespace AdbcDrivers.BigQuery
         // default value per https://pkg.go.dev/cloud.google.com/go/bigquery#section-readme
         public const string DetectProjectId = "*detect-project-id*";
 
+        // Tracing constants
+        public const string TraceQueryTextEnvironmentVariable = "ADBC_BIGQUERY_TRACE_QUERY_TEXT";
+        public const long MaxAllowedTraceFileSizeKb = 10240;
+        public const int MaxAllowedTraceFiles = 999;
+
         // BigQuery's server-side default for GetQueryResultsOptions.Timeout when not set (null) is 5 minutes.
         // See: https://cloud.google.com/bigquery/docs/reference/rest/v2/jobs/getQueryResults
         public const int DefaultQueryResultsTimeoutSeconds = 300;
