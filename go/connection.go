@@ -143,7 +143,7 @@ func (c *connectionImpl) GetDBSchemasForCatalog(ctx context.Context, catalog str
 			break
 		}
 		if err != nil {
-			return nil, err
+			return nil, errToAdbcErr(adbc.StatusInternal, err, "list datasets in %s", catalog)
 		}
 		if schemaPattern.MatchString(ds.DatasetID) {
 			res = append(res, ds.DatasetID)
@@ -175,7 +175,7 @@ func (c *connectionImpl) GetTablesForDBSchema(ctx context.Context, catalog strin
 			break
 		}
 		if err != nil {
-			return nil, err
+			return nil, errToAdbcErr(adbc.StatusInternal, err, "list tables in %s.%s", catalog, schema)
 		}
 		if c.skipQueryResultTables && isQueryResultTable(schema, table.TableID) {
 			continue
@@ -963,10 +963,7 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		}
 		tokenSource, err := impersonate.CredentialsTokenSource(ctx, impCfg)
 		if err != nil {
-			return adbc.Error{
-				Code: adbc.StatusInvalidArgument,
-				Msg:  fmt.Sprintf("[bq] failed to create impersonated token source: %s", err.Error()),
-			}
+			return errToAdbcErr(adbc.StatusInvalidArgument, err, "create impersonated token source")
 		}
 		// Replace any existing token source with the impersonated one
 		authOptions = []option.ClientOption{option.WithTokenSource(tokenSource)}
