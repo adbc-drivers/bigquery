@@ -373,14 +373,14 @@ The following exporters are supported: `adbcfile`.
 | Tracing Parameters | Description | Default Value |
 | :---               | :---        | :---          |
 | `adbc.traces.exporter` | Exports traces to rotating files in a folder. Supported: `adbcfile` | |
-| `adbc.traces.exporter.adbcfile.location` | The location where ADBC file traces will be stored. | See [File Exporter](#file-exporter) for `adbcflie` |
-| `adbc.traces.exporter.adbcfile.maxtracesizekb` | The maximum size of a single ADBC file trace in kilobytes. | `1024` |
-| `adbc.traces.exporter.adbcfile.maxtracefiles` | The maximum number of ADBC file traces to retain. | `999` |
+| `adbc.traces.exporter.adbcfile.location` | The location where ADBC file traces will be stored. Must be within the default traces folder (relative paths are resolved under it; external paths, parent directory traversal, and symbolic links are rejected). | See [File Exporter](#file-exporter) for `adbcfile` |
+| `adbc.traces.exporter.adbcfile.maxtracesizekb` | The maximum size of a single ADBC file trace in kilobytes (valid range: `1`–`10240`). | `1024` |
+| `adbc.traces.exporter.adbcfile.maxtracefiles` | The maximum number of ADBC file traces to retain per connection (valid range: `1`–`999`). | `999` |
 
 #### File Exporter
 
-For the `adbcfile` exporter, rotating trace files are written to a folder. The file names are created with the following pattern:
-`apache.arrow.adbc.drivers.bigquery-<YYYY-MM-DD-HH-mm-ss-fff>-<process-id>.log`.
+For the `adbcfile` exporter, rotating trace files are written to a folder scoped to each connection instance so rotation does not delete files created by other connections. The file names are created with the following pattern:
+`AdbcDrivers.BigQuery-<connection-id>-trace-<YYYY-MM-DD-HH-mm-ss-ffffff>-<process-id>.log`.
 
 The folder used depends on the platform.
 
@@ -392,3 +392,7 @@ The folder used depends on the platform.
 
 By default, up to 999 files of maximum size 1024 KB are written to
 the trace folder.
+
+#### Query Text Tracing
+
+SQL query text (`db.query.text`) is omitted from tracing activities by default so that query literals are not broadcast to process-wide `ActivityListener` subscribers or external OpenTelemetry exporters. To opt in, set the host environment variable `ADBC_BIGQUERY_TRACE_QUERY_TEXT=true`.

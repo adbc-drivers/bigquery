@@ -25,9 +25,11 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -221,13 +223,20 @@ namespace AdbcDrivers.BigQuery
         }
 
         /// <summary>
-        /// Conditional used to determines if it is safe to trace
+        /// Determines whether SQL query text (<c>db.query.text</c>) should be recorded on tracing activities.
         /// </summary>
         /// <remarks>
-        /// It is safe to write to some output types (ie, files) but not others (ie, a shared resource).
+        /// Disabled by default because <see cref="Activity"/> tags are visible to all listeners attached in the process
+        /// (including external OpenTelemetry exporters). Set the host environment variable
+        /// <see cref="BigQueryConstants.TraceQueryTextEnvironmentVariable"/> to <c>true</c> to opt in.
         /// </remarks>
-        /// <returns></returns>
-        internal bool IsSafeToTrace => _fileActivityListener != null;
+        internal bool IsSafeToTrace => IsQueryTextTracingEnabled();
+
+        internal static bool IsQueryTextTracingEnabled()
+        {
+            string? value = Environment.GetEnvironmentVariable(BigQueryConstants.TraceQueryTextEnvironmentVariable);
+            return bool.TryParse(value, out bool enabled) && enabled;
+        }
 
         internal bool CreateLargeResultsDataset { get; private set; } = true;
 
@@ -326,23 +335,227 @@ namespace AdbcDrivers.BigQuery
             properties.TryGetValue(ListenersOptions.AdbcFile.Location, out string? adbcFileLocation);
             properties.TryGetValue(ListenersOptions.AdbcFile.MaxTraceFileSizeKb, out string? maxTraceFileSizeKbOption);
             properties.TryGetValue(ListenersOptions.AdbcFile.MaxTraceFiles, out string? maxTraceFilesOption);
-            long maxTraceFileSizeKb = long.TryParse(maxTraceFileSizeKbOption, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedMaxTraceFileSizeKb) && parsedMaxTraceFileSizeKb > 0
-                ? parsedMaxTraceFileSizeKb
-                : FileActivityListener.MaxFileSizeKbDefault;
-            int maxTraceFiles = int.TryParse(maxTraceFilesOption, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedMaxTraceFiles) && parsedMaxTraceFiles > 0
-                ? parsedMaxTraceFiles
-                : FileActivityListener.MaxTraceFilesDefault;
+
+            long maxTraceFileSizeKb = ParseMaxTraceFileSizeKb(maxTraceFileSizeKbOption);
+            int maxTraceFiles = ParseMaxTraceFiles(maxTraceFilesOption);
+
+            string? effectiveExporter = string.IsNullOrWhiteSpace(exporterOption)
+                ? Environment.GetEnvironmentVariable(ListenersOptions.Environment.Exporter)
+                : exporterOption;
+            bool isAdbcFileExporter = string.Equals(
+                effectiveExporter,
+                ListenersOptions.Exporters.AdbcFile,
+                StringComparison.OrdinalIgnoreCase);
+
+            string? validatedLocation = null;
+            if (!string.IsNullOrEmpty(adbcFileLocation))
+            {
+                validatedLocation = ResolveValidatedTracesLocation(adbcFileLocation);
+            }
+            else if (isAdbcFileExporter)
+            {
+                validatedLocation = ResolveValidatedTracesLocation(null);
+            }
+
+            if (!isAdbcFileExporter)
+            {
+                fileActivityListener = null;
+                return false;
+            }
+
+            // Scope the trace file base name to this connection instance so file rotation
+            // only removes files produced by this connection.
+            string traceFileBaseName = $"{AssemblyName}-{_traceInstanceId}";
 
             // This listener will only listen for activity from this specific connection instance.
             bool shouldListenTo(ActivitySource source) => source.Tags?.Any(t => ReferenceEquals(t.Key, _traceInstanceId)) == true;
             return FileActivityListener.TryActivateFileListener(
-                AssemblyName,
+                traceFileBaseName,
                 exporterOption,
                 out fileActivityListener,
                 shouldListenTo: shouldListenTo,
-                tracesLocation: adbcFileLocation,
+                tracesLocation: validatedLocation,
                 maxTraceFileSizeKb: maxTraceFileSizeKb,
                 maxTraceFiles: maxTraceFiles);
+        }
+
+        internal static string GetDefaultTracesLocation() =>
+            new DirectoryInfo(
+                Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Apache.Arrow.Adbc",
+                    "Traces")).FullName;
+
+        internal static long ParseMaxTraceFileSizeKb(string? value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return FileActivityListener.MaxFileSizeKbDefault;
+            }
+
+            if (!long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed) ||
+                parsed < 1 ||
+                parsed > BigQueryConstants.MaxAllowedTraceFileSizeKb)
+            {
+                throw new ArgumentException(
+                    $"The value '{value}' for parameter '{ListenersOptions.AdbcFile.MaxTraceFileSizeKb}' must be an integer between 1 and {BigQueryConstants.MaxAllowedTraceFileSizeKb}.");
+            }
+
+            return parsed;
+        }
+
+        internal static int ParseMaxTraceFiles(string? value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return FileActivityListener.MaxTraceFilesDefault;
+            }
+
+            if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) ||
+                parsed < 1 ||
+                parsed > BigQueryConstants.MaxAllowedTraceFiles)
+            {
+                throw new ArgumentException(
+                    $"The value '{value}' for parameter '{ListenersOptions.AdbcFile.MaxTraceFiles}' must be an integer between 1 and {BigQueryConstants.MaxAllowedTraceFiles}.");
+            }
+
+            return parsed;
+        }
+
+        internal static string ResolveValidatedTracesLocation(string? configuredLocation, string? defaultTracesRoot = null)
+        {
+            string baseRoot = NormalizeDirectoryPath(defaultTracesRoot ?? GetDefaultTracesLocation());
+
+            if (configuredLocation == null)
+            {
+                ValidateNoReparsePointsOrNonDirectories(baseRoot, baseRoot, baseRoot);
+                return baseRoot;
+            }
+
+            if (string.IsNullOrWhiteSpace(configuredLocation) ||
+                configuredLocation.IndexOf('\0') >= 0 ||
+                configuredLocation.IndexOfAny(Path.GetInvalidPathChars()) >= 0)
+            {
+                throw new ArgumentException(
+                    $"The value '{configuredLocation}' for parameter '{ListenersOptions.AdbcFile.Location}' is not a valid directory path.");
+            }
+
+            string candidate;
+            try
+            {
+                string combined = Path.IsPathRooted(configuredLocation)
+                    ? configuredLocation
+                    : Path.Combine(baseRoot, configuredLocation);
+                candidate = NormalizeDirectoryPath(combined);
+            }
+            catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is PathTooLongException)
+            {
+                throw new ArgumentException(
+                    $"The value '{configuredLocation}' for parameter '{ListenersOptions.AdbcFile.Location}' is not a valid directory path.",
+                    ex);
+            }
+
+            StringComparison pathComparison = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
+            string rootWithSeparator = baseRoot.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
+                ? baseRoot
+                : baseRoot + Path.DirectorySeparatorChar;
+
+            if (!candidate.Equals(baseRoot, pathComparison) &&
+                !candidate.StartsWith(rootWithSeparator, pathComparison))
+            {
+                throw new ArgumentException(
+                    $"The value '{configuredLocation}' for parameter '{ListenersOptions.AdbcFile.Location}' must be within the default traces directory '{baseRoot}'.");
+            }
+
+            ValidateNoReparsePointsOrNonDirectories(baseRoot, candidate, configuredLocation);
+            return candidate;
+        }
+
+        private static string NormalizeDirectoryPath(string path)
+        {
+            string fullPath = Path.GetFullPath(path);
+            string? pathRoot = Path.GetPathRoot(fullPath);
+            if (string.IsNullOrEmpty(pathRoot) || fullPath.Equals(pathRoot, StringComparison.Ordinal))
+            {
+                return fullPath;
+            }
+
+            return fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+
+        private static void ValidateNoReparsePointsOrNonDirectories(string baseRoot, string candidate, string configuredLocation)
+        {
+            if (TryGetFileAttributes(baseRoot, out FileAttributes rootAttributes))
+            {
+                ValidateDirectorySegmentAttributes(rootAttributes, configuredLocation);
+            }
+            else
+            {
+                return;
+            }
+
+            if (candidate.Length <= baseRoot.Length)
+            {
+                return;
+            }
+
+            string rootWithSeparator = baseRoot.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
+                ? baseRoot
+                : baseRoot + Path.DirectorySeparatorChar;
+
+            string relativePath = candidate.Substring(rootWithSeparator.Length);
+            string[] segments = relativePath.Split(
+                new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+                StringSplitOptions.RemoveEmptyEntries);
+
+            string current = baseRoot;
+            foreach (string segment in segments)
+            {
+                current = Path.Combine(current, segment);
+                if (!TryGetFileAttributes(current, out FileAttributes attributes))
+                {
+                    break;
+                }
+
+                ValidateDirectorySegmentAttributes(attributes, configuredLocation);
+            }
+        }
+
+        private static void ValidateDirectorySegmentAttributes(FileAttributes attributes, string configuredLocation)
+        {
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new ArgumentException(
+                    $"The value '{configuredLocation}' for parameter '{ListenersOptions.AdbcFile.Location}' cannot traverse a symbolic link or reparse point.");
+            }
+
+            if ((attributes & FileAttributes.Directory) == 0)
+            {
+                throw new ArgumentException(
+                    $"The value '{configuredLocation}' for parameter '{ListenersOptions.AdbcFile.Location}' must refer to a directory.");
+            }
+        }
+
+        private static bool TryGetFileAttributes(string path, out FileAttributes attributes)
+        {
+            try
+            {
+                attributes = File.GetAttributes(path);
+                return true;
+            }
+            catch (FileNotFoundException)
+            {
+                attributes = default;
+                return false;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                attributes = default;
+                return false;
+            }
         }
 
         public override IEnumerable<KeyValuePair<string, object?>>? GetActivitySourceTags(IReadOnlyDictionary<string, string> properties)
