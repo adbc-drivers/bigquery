@@ -108,6 +108,10 @@ func TestAccessTokenStorageWriteIsRefusedBeforeIngestion(t *testing.T) {
 				ctx := context.Background()
 				requests := make(chan struct{}, 1)
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					// The Storage Read client may send an HTTP/2 preface during connection setup.
+					if r.Method == "PRI" && r.RequestURI == "*" && r.Proto == "HTTP/2.0" {
+						return
+					}
 					select {
 					case requests <- struct{}{}:
 					default:
