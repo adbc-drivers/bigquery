@@ -204,6 +204,7 @@ namespace AdbcDrivers.BigQuery.MockServer
 
         public string? LastRestUserAgent { get; private set; }
         public string? LastGrpcUserAgent { get; private set; }
+        public string? LastRestQuotaProject { get; private set; }
 
         /// <summary>
         /// The location given to a job created without one, as BigQuery infers it from the query's
@@ -386,6 +387,9 @@ namespace AdbcDrivers.BigQuery.MockServer
             app.Use(async (context, next) =>
             {
                 LastRestUserAgent = context.Request.Headers.UserAgent.ToString();
+                LastRestQuotaProject = context.Request.Headers.TryGetValue("x-goog-user-project", out var quotaProject)
+                    ? quotaProject.ToString()
+                    : null;
                 // Captured for Record, which runs inside the route handlers.
                 string authorization = context.Request.Headers.Authorization.ToString();
                 _requestAccessToken.Value = authorization.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
@@ -616,6 +620,7 @@ namespace AdbcDrivers.BigQuery.MockServer
                     StatementType = queryText?.TrimStart().StartsWith("UPDATE", StringComparison.OrdinalIgnoreCase) == true ? "UPDATE" : "SELECT",
                     NumDmlAffectedRows = queryText?.TrimStart().StartsWith("UPDATE", StringComparison.OrdinalIgnoreCase) == true ? 2 : null,
                     Location = jobRequest?.JobReference?.Location ?? InferredJobLocation ?? "US",
+                    DestinationTable = jobRequest?.Configuration?.Query?.DestinationTable,
                 };
 
                 // If CreateSession is requested, generate a new session ID
@@ -1045,7 +1050,7 @@ namespace AdbcDrivers.BigQuery.MockServer
                 {
                     Query = new JobConfigurationQuery
                     {
-                        DestinationTable = new TableReference
+                        DestinationTable = mockJob.DestinationTable ?? new TableReference
                         {
                             ProjectId = mockJob.ProjectId,
                             DatasetId = "_mock_temp",
@@ -1102,6 +1107,7 @@ namespace AdbcDrivers.BigQuery.MockServer
             public string StatementType { get; set; } = "SELECT";
             public long? NumDmlAffectedRows { get; set; }
             public string Location { get; set; } = "US";
+            public TableReference? DestinationTable { get; set; }
             public DateTimeOffset CreatedUtc { get; } = DateTimeOffset.UtcNow;
 
             /// <summary>Whether jobs.cancel has been called for this job.</summary>
