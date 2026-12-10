@@ -807,6 +807,82 @@ namespace AdbcDrivers.BigQuery.Tests.MockServer
             Assert.Equal("token-2", insert.AccessToken);
         }
 
+        [Fact]
+        public async Task SendsBillingProjectQuotaHeaderOnRestAndUsesBillingProjectForReadSession()
+        {
+            using var mockServer = new BigQueryMockServer();
+            ConfigureSingleRowStorageResults(mockServer);
+
+            var parameters = CreateParameters(mockServer);
+            parameters[BigQueryParameters.ProjectId] = "shared-data-project";
+            parameters[BigQueryParameters.BillingProjectId] = "tenant-billing-project";
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(parameters);
+            using AdbcConnection connection = database.Connect(new Dictionary<string, string>());
+
+            using (AdbcStatement queryStmt = connection.CreateStatement())
+            {
+                queryStmt.SqlQuery = "SELECT 42 AS value";
+                QueryResult result = queryStmt.ExecuteQuery();
+                await AssertSingleRowAsync(result);
+            }
+
+            Assert.Equal("tenant-billing-project", mockServer.LastRestQuotaProject);
+            Assert.Equal("projects/tenant-billing-project", mockServer.ReadService.LastCreateReadSessionParent);
+        }
+
+        [Fact]
+        public async Task CreateReadSessionUsesBillingProjectWhenDestinationTableIsInAnotherProject()
+        {
+            using var mockServer = new BigQueryMockServer();
+            ConfigureSingleRowStorageResults(mockServer);
+
+            var parameters = CreateParameters(mockServer);
+            parameters[BigQueryParameters.ProjectId] = "shared-data-project";
+            parameters[BigQueryParameters.BillingProjectId] = "tenant-billing-project";
+            parameters[BigQueryParameters.AllowLargeResults] = "true";
+            parameters[BigQueryParameters.LargeResultsDestinationTable] = "shared-data-project.shared_dataset.dest_table";
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(parameters);
+            using AdbcConnection connection = database.Connect(new Dictionary<string, string>());
+
+            using (AdbcStatement queryStmt = connection.CreateStatement())
+            {
+                queryStmt.SqlQuery = "SELECT 42 AS value";
+                QueryResult result = queryStmt.ExecuteQuery();
+                await AssertSingleRowAsync(result);
+            }
+
+            Assert.Equal("tenant-billing-project", mockServer.LastRestQuotaProject);
+            Assert.Equal("projects/shared-data-project/datasets/shared_dataset/tables/dest_table", mockServer.ReadService.LastCreateReadSessionTable);
+            Assert.Equal("projects/tenant-billing-project", mockServer.ReadService.LastCreateReadSessionParent);
+        }
+
+        [Fact]
+        public async Task OmitsQuotaProjectHeaderWhenBillingProjectNotConfigured()
+        {
+            using var mockServer = new BigQueryMockServer();
+            ConfigureSingleRowStorageResults(mockServer);
+
+            var parameters = CreateParameters(mockServer);
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(parameters);
+            using AdbcConnection connection = database.Connect(new Dictionary<string, string>());
+
+            using (AdbcStatement queryStmt = connection.CreateStatement())
+            {
+                queryStmt.SqlQuery = "SELECT 42 AS value";
+                QueryResult result = queryStmt.ExecuteQuery();
+                await AssertSingleRowAsync(result);
+            }
+
+            Assert.Null(mockServer.LastRestQuotaProject);
+            Assert.Equal("projects/mock-project", mockServer.ReadService.LastCreateReadSessionParent);
+        }
+
     }
 }
 
