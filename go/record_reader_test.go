@@ -23,18 +23,26 @@
 package bigquery
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
 	"cloud.google.com/go/bigquery"
 	"github.com/apache/arrow-adbc/go/adbc"
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/flight"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
+	bq "google.golang.org/api/bigquery/v2"
+	"google.golang.org/api/option"
 )
 
 func TestEmptyArrowIteratorNext(t *testing.T) {
@@ -236,4 +244,362 @@ func TestIpcReaderFromArrowIteratorPropagatesReaderError(t *testing.T) {
 	require.True(t, ok)
 	require.Nil(t, rdr)
 	require.Nil(t, schema)
+}
+
+func TestArrowValueToQueryParameterValueListVariants(t *testing.T) {
+	tests := []struct {
+		name  string
+		build func(mem memory.Allocator) (arrow.Field, arrow.Array)
+	}{
+		{
+			name: "List",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewListBuilder(mem, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.Append(true)
+				b.ValueBuilder().(*array.Int64Builder).AppendValues([]int64{10, 20}, nil)
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+		{
+			name: "LargeList",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewLargeListBuilder(mem, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.Append(true)
+				b.ValueBuilder().(*array.Int64Builder).AppendValues([]int64{10, 20}, nil)
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+		{
+			name: "FixedSizeList",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewFixedSizeListBuilder(mem, 2, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.Append(true)
+				b.ValueBuilder().(*array.Int64Builder).AppendValues([]int64{10, 20}, nil)
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+		{
+			name: "ListView",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewListViewBuilder(mem, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.AppendWithSize(true, 2)
+				b.ValueBuilder().(*array.Int64Builder).AppendValues([]int64{10, 20}, nil)
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+		{
+			name: "LargeListView",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewLargeListViewBuilder(mem, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.AppendWithSize(true, 2)
+				b.ValueBuilder().(*array.Int64Builder).AppendValues([]int64{10, 20}, nil)
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer mem.AssertSize(t, 0)
+
+			field, arr := tc.build(mem)
+			defer arr.Release()
+
+			param, err := arrowValueToQueryParameterValue(field, arr, 0)
+			require.NoError(t, err)
+
+			qpv, ok := param.Value.(*bigquery.QueryParameterValue)
+			require.True(t, ok)
+			assert.Equal(t, "ARRAY", qpv.Type.TypeKind)
+			require.NotNil(t, qpv.Type.ArrayElementType)
+			assert.Equal(t, "INT64", qpv.Type.ArrayElementType.TypeKind)
+			require.Len(t, qpv.ArrayValue, 2)
+			assert.Equal(t, "10", qpv.ArrayValue[0].Value.(*bigquery.QueryParameterValue).Value)
+			assert.Equal(t, "20", qpv.ArrayValue[1].Value.(*bigquery.QueryParameterValue).Value)
+		})
+	}
+}
+
+func TestArrowValueToQueryParameterValueEmptyListSerialization(t *testing.T) {
+	tests := []struct {
+		name  string
+		build func(mem memory.Allocator) (arrow.Field, arrow.Array)
+	}{
+		{
+			name: "List",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewListBuilder(mem, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.AppendEmptyValue()
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+		{
+			name: "LargeList",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewLargeListBuilder(mem, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.AppendEmptyValue()
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+		{
+			name: "FixedSizeListZero",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewFixedSizeListBuilder(mem, 0, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.Append(true)
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+		{
+			name: "ListView",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewListViewBuilder(mem, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.AppendEmptyValue()
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+		{
+			name: "LargeListView",
+			build: func(mem memory.Allocator) (arrow.Field, arrow.Array) {
+				b := array.NewLargeListViewBuilder(mem, arrow.PrimitiveTypes.Int64)
+				defer b.Release()
+				b.AppendEmptyValue()
+				arr := b.NewArray()
+				return arrow.Field{Name: "p", Type: arr.DataType(), Nullable: true}, arr
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer mem.AssertSize(t, 0)
+
+			field, arr := tc.build(mem)
+			defer arr.Release()
+
+			param, err := arrowValueToQueryParameterValue(field, arr, 0)
+			require.NoError(t, err)
+
+			var gotJob bq.Job
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				require.NoError(t, json.NewDecoder(r.Body).Decode(&gotJob))
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"jobReference":{"projectId":"test-project","location":"US","jobId":"job-1"},"status":{"state":"DONE"}}`))
+			}))
+			defer srv.Close()
+
+			client, err := bigquery.NewClient(
+				context.Background(),
+				"test-project",
+				option.WithEndpoint(srv.URL+"/bigquery/v2/"),
+				option.WithHTTPClient(srv.Client()),
+				option.WithoutAuthentication(),
+			)
+			require.NoError(t, err)
+			defer func() { require.NoError(t, client.Close()) }()
+
+			q := client.Query("SELECT ?")
+			q.Parameters = []bigquery.QueryParameter{param}
+			_, err = q.Run(context.Background())
+			require.NoError(t, err)
+
+			require.NotNil(t, gotJob.Configuration)
+			require.NotNil(t, gotJob.Configuration.Query)
+			require.Len(t, gotJob.Configuration.Query.QueryParameters, 1)
+			gotParam := gotJob.Configuration.Query.QueryParameters[0]
+			require.NotNil(t, gotParam.ParameterType)
+			assert.Equal(t, "ARRAY", gotParam.ParameterType.Type)
+			require.NotNil(t, gotParam.ParameterType.ArrayType)
+			assert.Equal(t, "INT64", gotParam.ParameterType.ArrayType.Type)
+			require.NotNil(t, gotParam.ParameterValue)
+			assert.Empty(t, gotParam.ParameterValue.ArrayValues)
+			assert.Empty(t, gotParam.ParameterValue.Value)
+		})
+	}
+}
+
+func TestArrowValueToQueryParameterValueInvalidListOffsets(t *testing.T) {
+	newInt64Child := func(mem memory.Allocator) arrow.Array {
+		vb := array.NewInt64Builder(mem)
+		defer vb.Release()
+		vb.AppendValues([]int64{10, 20}, nil)
+		return vb.NewArray()
+	}
+
+	for _, tc := range []struct {
+		name    string
+		offsets []int32
+		sizes   []int32
+	}{
+		{name: "NonMonotonicListOffsets", offsets: []int32{2, 0}},
+		{name: "OutOfBoundsListOffsets", offsets: []int32{0, 10}},
+		{name: "NegativeListViewSize", offsets: []int32{0}, sizes: []int32{-1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer mem.AssertSize(t, 0)
+
+			child := newInt64Child(mem)
+			defer child.Release()
+
+			offsetsBuf := memory.NewResizableBuffer(mem)
+			defer offsetsBuf.Release()
+			offsetsBuf.Resize(len(tc.offsets) * arrow.Int32SizeBytes)
+			copy(arrow.Int32Traits.CastFromBytes(offsetsBuf.Bytes()), tc.offsets)
+
+			var (
+				dt  arrow.DataType
+				arr arrow.Array
+			)
+			if tc.sizes != nil {
+				sizesBuf := memory.NewResizableBuffer(mem)
+				defer sizesBuf.Release()
+				sizesBuf.Resize(len(tc.sizes) * arrow.Int32SizeBytes)
+				copy(arrow.Int32Traits.CastFromBytes(sizesBuf.Bytes()), tc.sizes)
+
+				dt = arrow.ListViewOf(arrow.PrimitiveTypes.Int64)
+				data := array.NewData(dt, 1, []*memory.Buffer{nil, offsetsBuf, sizesBuf}, []arrow.ArrayData{child.Data()}, 0, 0)
+				defer data.Release()
+				arr = array.NewListViewData(data)
+			} else {
+				dt = arrow.ListOf(arrow.PrimitiveTypes.Int64)
+				data := array.NewData(dt, 1, []*memory.Buffer{nil, offsetsBuf}, []arrow.ArrayData{child.Data()}, 0, 0)
+				defer data.Release()
+				arr = array.NewListData(data)
+			}
+			defer arr.Release()
+
+			_, err := arrowValueToQueryParameterValue(arrow.Field{Name: "p", Type: dt}, arr, 0)
+			requireStatus(t, err, adbc.StatusInvalidArgument)
+		})
+	}
+}
+
+func TestArrowValueToQueryParameterValueInvalidTimestampTimezone(t *testing.T) {
+	for _, isNull := range []bool{false, true} {
+		name := "NonNull"
+		if isNull {
+			name = "Null"
+		}
+		t.Run(name, func(t *testing.T) {
+			mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+			defer mem.AssertSize(t, 0)
+
+			tsType := &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "Invalid/Zone"}
+			b := array.NewTimestampBuilder(mem, tsType)
+			defer b.Release()
+			if isNull {
+				b.AppendNull()
+			} else {
+				b.Append(1_000_000)
+			}
+
+			arr := b.NewArray()
+			defer arr.Release()
+
+			_, err := arrowValueToQueryParameterValue(arrow.Field{Name: "ts", Type: tsType, Nullable: true}, arr, 0)
+			requireStatus(t, err, adbc.StatusInvalidArgument)
+		})
+	}
+}
+
+func TestCleanupRecordReaderWaitsForBlockedWorkerAndDrainsChannel(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+
+	schema := arrow.NewSchema([]arrow.Field{{Name: "v", Type: arrow.PrimitiveTypes.Int64}}, nil)
+	makeBatch := func(v int64) arrow.RecordBatch {
+		bldr := array.NewRecordBuilder(mem, schema)
+		defer bldr.Release()
+		bldr.Field(0).(*array.Int64Builder).Append(v)
+		return bldr.NewRecordBatch()
+	}
+	batch1 := makeBatch(1)
+	defer batch1.Release()
+	batch2 := makeBatch(2)
+	defer batch2.Release()
+
+	ch := make(chan arrow.RecordBatch, 1)
+	group, groupCtx := errgroup.WithContext(context.Background())
+	ctx, cancelFn := context.WithCancel(groupCtx)
+
+	workerBlocked := make(chan struct{})
+	workerCancelled := make(chan struct{})
+	allowWorkerExit := make(chan struct{})
+	workerExited := make(chan struct{})
+
+	group.Go(func() error {
+		defer close(workerExited)
+		batch1.Retain()
+		ch <- batch1
+
+		batch2.Retain()
+		close(workerBlocked)
+		select {
+		case ch <- batch2:
+			return errors.New("unexpectedly sent second batch into full channel")
+		case <-ctx.Done():
+			batch2.Release()
+			close(workerCancelled)
+			<-allowWorkerExit
+			return checkContext(ctx, nil)
+		}
+	})
+
+	select {
+	case <-workerBlocked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not buffer first batch and prepare second send")
+	}
+	require.Len(t, ch, 1)
+
+	cleanupDone := make(chan struct{})
+	go func() {
+		cleanupRecordReader(cancelFn, group, ch)
+		close(cleanupDone)
+	}()
+
+	select {
+	case <-workerCancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not observe context cancellation")
+	}
+	select {
+	case <-cleanupDone:
+		t.Fatal("cleanupRecordReader returned before worker exited")
+	default:
+	}
+
+	close(allowWorkerExit)
+	select {
+	case <-cleanupDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cleanupRecordReader did not return after worker exited")
+	}
+	select {
+	case <-workerExited:
+	default:
+		t.Fatal("worker had not exited when cleanupRecordReader returned")
+	}
+	_, open := <-ch
+	require.False(t, open)
 }

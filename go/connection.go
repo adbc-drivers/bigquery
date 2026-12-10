@@ -34,6 +34,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -42,6 +43,7 @@ import (
 	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
 	"golang.org/x/oauth2"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
@@ -151,7 +153,7 @@ func (c *connectionImpl) GetDBSchemasForCatalog(ctx context.Context, catalog str
 	return res, nil
 }
 
-func (c *connectionImpl) GetTablesForDBSchema(ctx context.Context, catalog string, schema string, tableFilter *string, columnFilter *string, includeColumns bool) ([]driverbase.TableInfo, error) {
+func (c *connectionImpl) GetTablesForDBSchema(ctx context.Context, catalog string, schema string, tableFilter *string, columnFilter *string, _ []string, includeColumns bool) ([]driverbase.TableInfo, error) {
 	tablePattern, err := driverbase.PatternToRegexp(tableFilter)
 	if err != nil {
 		return nil, err
@@ -165,6 +167,10 @@ func (c *connectionImpl) GetTablesForDBSchema(ctx context.Context, catalog strin
 	tables := make([]*bigquery.Table, 0)
 	for {
 		table, err := it.Next()
+		if apiErr, ok := errors.AsType[*googleapi.Error](err); ok && apiErr.Code == http.StatusNotFound {
+			// TOC/TOU - skip, don't error
+			return []driverbase.TableInfo{}, nil
+		}
 		if err == iterator.Done {
 			break
 		}
@@ -294,7 +300,7 @@ func tableInfoFromMetadata(catalog string, schema string, tableID string, md *bi
 
 	return driverbase.TableInfo{
 		TableName:        tableID,
-		TableType:        string(md.Type),
+		TableType:        canonicalTableType(string(md.Type)),
 		TableConstraints: constraints,
 		TableColumns:     columns,
 	}, nil
@@ -435,7 +441,7 @@ func (c *connectionImpl) ListTableTypes(ctx context.Context) ([]string, error) {
 		string(bigquery.RegularTable),
 		string(bigquery.ViewTable),
 		string(bigquery.ExternalTable),
-		string(bigquery.MaterializedView),
+		canonicalTableType(string(bigquery.MaterializedView)),
 		string(bigquery.Snapshot),
 	}, nil
 }
@@ -1481,4 +1487,23 @@ func detectCredentialTypeFromJSON(data []byte) (option.CredentialsType, error) {
 		return "", fmt.Errorf("missing 'type' field in credential JSON")
 	}
 	return option.CredentialsType(f.Type), nil
+}
+
+func canonicalTableType(kind string) string {
+	switch kind {
+	case "BASE TABLE":
+		return string(bigquery.RegularTable)
+	case string(bigquery.MaterializedView):
+		return "MATERIALIZED VIEW"
+	default:
+		return kind
+	}
+}
+
+func (c *connectionImpl) GetObjects(ctx context.Context, depth adbc.ObjectDepth, catalog, schema, table, column *string, types []string) (array.RecordReader, error) {
+	types = slices.Clone(types)
+	for i, kind := range types {
+		types[i] = canonicalTableType(kind)
+	}
+	return driverbase.EnumerateObjects(ctx, c, c.Alloc, -1, depth, catalog, schema, table, column, types)
 }

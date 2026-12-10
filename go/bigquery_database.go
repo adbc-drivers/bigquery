@@ -110,7 +110,6 @@ func (d *databaseImpl) Open(ctx context.Context) (adbc.ConnectionWithContext, er
 		WithAutocommitSetter(conn).
 		WithCurrentNamespacer(conn).
 		WithTableTypeLister(conn).
-		WithDbObjectsEnumerator(conn).
 		Connection(), nil
 }
 
