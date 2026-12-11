@@ -287,7 +287,15 @@ func runPlainQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Cl
 	if _, err := validatePositiveIntOption(OptionQueryResultBufferSize, int64(resultRecordBufferSize), maxQueryResultBufferSize); err != nil {
 		return nil, -1, err
 	}
-	arrowIterator, schemaEnhancer, jobID, totalRows, err := runQuery(ctx, logger, client, query, false, st)
+	streamCtx, cancelFn := context.WithCancel(ctx)
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			cancelFn()
+		}
+	}()
+
+	arrowIterator, schemaEnhancer, jobID, totalRows, err := runQuery(streamCtx, logger, client, query, false, st)
 	if err != nil {
 		return nil, -1, err
 	}
@@ -297,13 +305,14 @@ func runPlainQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Cl
 		return nil, -1, err
 	}
 
-	result, err := newStreamingReader(ctx, schema, resultRecordBufferSize, func(ctx context.Context, ch chan<- arrow.RecordBatch) error {
+	result, err := newStreamingReader(streamCtx, cancelFn, schema, resultRecordBufferSize, func(ctx context.Context, ch chan<- arrow.RecordBatch) error {
 		return pumpRecordBatches(ctx, rdr, ch)
 	})
 	if err != nil {
 		rdr.Release()
 		return nil, -1, err
 	}
+	handedOff = true
 	return result, totalRows, nil
 }
 

@@ -30,6 +30,7 @@ import (
 
 	cloudbigquery "cloud.google.com/go/bigquery"
 	"github.com/adbc-drivers/driverbase-go/driverbase"
+	"github.com/adbc-drivers/driverbase-go/testutil"
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -364,7 +365,7 @@ func TestBeginExecutionAndCancelJobLifecycle(t *testing.T) {
 	defer srv.close()
 	client, err := srv.client()
 	require.NoError(t, err)
-	defer func() { require.NoError(t, client.Close()) }()
+	defer testutil.CheckedClose(t, client)
 
 	st := &statement{}
 	ctx1, op1 := st.beginExecution(context.Background())

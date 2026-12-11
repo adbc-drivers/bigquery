@@ -127,12 +127,17 @@ func pumpRecordBatches(ctx context.Context, source array.RecordReader, ch chan<-
 // and runs produce in a background goroutine. newStreamingReader exclusively
 // owns closing ch, guaranteeing that any error returned by produce is stored
 // before ch is closed and that no writer can send on a closed channel.
-func newStreamingReader(ctx context.Context, schema *arrow.Schema, resultRecordBufferSize int, produce func(ctx context.Context, ch chan<- arrow.RecordBatch) error) (*reader, error) {
+// If cancelFn is non-nil, the caller has already derived ctx with cancelFn and
+// transfers ownership of cancelFn to the reader; otherwise newStreamingReader
+// derives a cancellable child context from ctx.
+func newStreamingReader(ctx context.Context, cancelFn context.CancelFunc, schema *arrow.Schema, resultRecordBufferSize int, produce func(ctx context.Context, ch chan<- arrow.RecordBatch) error) (*reader, error) {
 	if _, err := validatePositiveIntOption(OptionQueryResultBufferSize, int64(resultRecordBufferSize), maxQueryResultBufferSize); err != nil {
 		return nil, err
 	}
 
-	ctx, cancelFn := context.WithCancel(ctx)
+	if cancelFn == nil {
+		ctx, cancelFn = context.WithCancel(ctx)
+	}
 	ch := make(chan arrow.RecordBatch, resultRecordBufferSize)
 	rdr := &reader{
 		refCount: 1,
@@ -192,13 +197,33 @@ func executeParameterizedRow(ctx context.Context, logger *slog.Logger, client *b
 	return ipcRdr, schema, rows, isEmpty, nil
 }
 
+type parameterizedRowExec func(ctx context.Context, batch arrow.RecordBatch, row int) (array.RecordReader, *arrow.Schema, int64, bool, error)
+
+func validateResultSchema(expected, actual *arrow.Schema) error {
+	if expected == nil && actual == nil {
+		return nil
+	}
+	if expected == nil || actual == nil || !expected.Equal(actual) {
+		return adbc.Error{
+			Code: adbc.StatusInternal,
+			Msg:  fmt.Sprintf("[bq] parameterized query returned mismatched schema: expected %v, got %v", expected, actual),
+		}
+	}
+	return nil
+}
+
 // newRecordReader executes a plain or parameterized query and returns a
 // streaming RecordReader backed by newStreamingReader.
 func newRecordReader(ctx context.Context, logger *slog.Logger, client *bigquery.Client, query *bigquery.Query, boundParameters array.RecordReader, parameterMode string, alloc memory.Allocator, resultRecordBufferSize, prefetchConcurrency int, st *statement) (array.RecordReader, int64, error) {
 	if boundParameters == nil {
 		return runPlainQuery(ctx, logger, client, query, alloc, resultRecordBufferSize, st)
 	}
+	return newParameterizedRecordReader(ctx, boundParameters, resultRecordBufferSize, prefetchConcurrency, func(ctx context.Context, batch arrow.RecordBatch, row int) (array.RecordReader, *arrow.Schema, int64, bool, error) {
+		return executeParameterizedRow(ctx, logger, client, query, batch, row, parameterMode, alloc, st)
+	})
+}
 
+func newParameterizedRecordReader(ctx context.Context, boundParameters array.RecordReader, resultRecordBufferSize, prefetchConcurrency int, execRow parameterizedRowExec) (array.RecordReader, int64, error) {
 	releaseParams := true
 	defer func() {
 		if releaseParams {
@@ -213,26 +238,33 @@ func newRecordReader(ctx context.Context, logger *slog.Logger, client *bigquery.
 		return nil, -1, err
 	}
 
+	streamCtx, cancelFn := context.WithCancel(ctx)
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			cancelFn()
+		}
+	}()
+
 	var (
-		schema      *arrow.Schema
-		totalRows   int64
-		firstIpcRdr *ipc.Reader
-		pendingRec  arrow.RecordBatch
-		startRow    int
-		hasMore     bool
+		schema     *arrow.Schema
+		totalRows  int64
+		firstRdr   array.RecordReader
+		pendingRec arrow.RecordBatch
+		startRow   int
 	)
 
-	for ctx.Err() == nil && boundParameters.Next() {
+	for streamCtx.Err() == nil && boundParameters.Next() {
 		rec := boundParameters.RecordBatch()
 		for i := range int(rec.NumRows()) {
-			ipcRdr, rowSchema, rows, isEmpty, err := executeParameterizedRow(ctx, logger, client, query, rec, i, parameterMode, alloc, st)
+			rowRdr, rowSchema, rows, isEmpty, err := execRow(streamCtx, rec, i)
 			if err != nil {
 				return nil, -1, err
 			}
 			schema = rowSchema
 
 			if isEmpty {
-				ipcRdr.Release()
+				rowRdr.Release()
 				if rows >= 0 && totalRows >= 0 {
 					totalRows += rows
 				} else {
@@ -241,82 +273,59 @@ func newRecordReader(ctx context.Context, logger *slog.Logger, client *bigquery.
 				continue
 			}
 
-			firstIpcRdr = ipcRdr
+			firstRdr = rowRdr
 			if i+1 < int(rec.NumRows()) {
 				pendingRec = rec
 				pendingRec.Retain()
 				startRow = i + 1
-				hasMore = true
-				totalRows = -1
-			} else {
-				for ctx.Err() == nil && boundParameters.Next() {
-					nextRec := boundParameters.RecordBatch()
-					if nextRec.NumRows() > 0 {
-						pendingRec = nextRec
-						pendingRec.Retain()
-						startRow = 0
-						hasMore = true
-						totalRows = -1
-						break
-					}
-				}
-				if !hasMore {
-					if err := checkContext(ctx, boundParameters.Err()); err != nil {
-						firstIpcRdr.Release()
-						return nil, -1, err
-					}
-					if rows >= 0 && totalRows >= 0 {
-						totalRows += rows
-					} else {
-						totalRows = -1
-					}
-				}
 			}
+			totalRows = -1
 			break
 		}
-		if firstIpcRdr != nil {
+		if firstRdr != nil {
 			break
 		}
 	}
 
-	if firstIpcRdr == nil {
+	if firstRdr == nil {
 		if err := boundParameters.Err(); err != nil {
 			return nil, -1, err
 		}
-		if err := checkContext(ctx, nil); err != nil {
+		if err := checkContext(streamCtx, nil); err != nil {
 			return nil, -1, err
 		}
 		return newEmptyReader(schema), totalRows, nil
 	}
 
-	ownsParams := hasMore
-	if ownsParams {
-		releaseParams = false
-	}
-
-	rdr, err := newStreamingReader(ctx, schema, resultRecordBufferSize, func(ctx context.Context, ch chan<- arrow.RecordBatch) error {
+	releaseParams = false
+	rdr, err := newStreamingReader(streamCtx, cancelFn, schema, resultRecordBufferSize, func(ctx context.Context, ch chan<- arrow.RecordBatch) error {
 		defer func() {
 			if pendingRec != nil {
 				pendingRec.Release()
 			}
-			if ownsParams {
-				boundParameters.Release()
-			}
+			boundParameters.Release()
 		}()
 
-		if err := pumpRecordBatches(ctx, firstIpcRdr, ch); err != nil {
+		if err := pumpRecordBatches(ctx, firstRdr, ch); err != nil {
 			return err
 		}
 
 		runRemainingBatch := func(batch arrow.RecordBatch, fromRow int) error {
 			for i := fromRow; i < int(batch.NumRows()); i++ {
-				rowRdr, _, _, isEmpty, err := executeParameterizedRow(ctx, logger, client, query, batch, i, parameterMode, alloc, st)
+				if ctx.Err() != nil {
+					return checkContext(ctx, nil)
+				}
+				rowRdr, rowSchema, _, isEmpty, err := execRow(ctx, batch, i)
 				if err != nil {
 					return err
 				}
 				if isEmpty {
 					rowRdr.Release()
 					continue
+				}
+				if err := validateResultSchema(schema, rowSchema); err != nil {
+					rowRdr.Release()
+					return err
 				}
 				if err := pumpRecordBatches(ctx, rowRdr, ch); err != nil {
 					return err
@@ -334,30 +343,26 @@ func newRecordReader(ctx context.Context, logger *slog.Logger, client *bigquery.
 			}
 		}
 
-		if ownsParams {
-			for ctx.Err() == nil && boundParameters.Next() {
-				batch := boundParameters.RecordBatch()
-				if batch.NumRows() == 0 {
-					continue
-				}
-				if err := runRemainingBatch(batch, 0); err != nil {
-					return err
-				}
+		for ctx.Err() == nil && boundParameters.Next() {
+			batch := boundParameters.RecordBatch()
+			if batch.NumRows() == 0 {
+				continue
 			}
-			return checkContext(ctx, boundParameters.Err())
+			if err := runRemainingBatch(batch, 0); err != nil {
+				return err
+			}
 		}
-		return nil
+		return checkContext(ctx, boundParameters.Err())
 	})
 	if err != nil {
-		firstIpcRdr.Release()
+		firstRdr.Release()
 		if pendingRec != nil {
 			pendingRec.Release()
 		}
-		if ownsParams {
-			releaseParams = true
-		}
+		releaseParams = true
 		return nil, -1, err
 	}
+	handedOff = true
 	return rdr, totalRows, nil
 }
 
