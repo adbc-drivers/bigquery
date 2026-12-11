@@ -357,9 +357,9 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
   Whether the query uses positional (`?`) or named (`@p`) parameters. A query cannot mix both kinds.
 
 `bigquery.query.prefetch_concurrency`
-: **Type:** integer. **Default:** 10
+: **Type:** integer (>= 1). **Default:** 10
 
-  This option currently has no effect (unless you set it to 0, which will cause the reader to hang).
+  This option currently has no effect. Values less than 1 are rejected with `INVALID_ARGUMENT`.
 
 `bigquery.query.priority`
 : **Values:** `BATCH`, `INTERACTIVE`. **Default:** `INTERACTIVE`
@@ -367,9 +367,9 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
   The priority with which to schedule the query. For more information, see the [BigQuery documentation](https://cloud.google.com/bigquery/querying-data#batchqueries).
 
 `bigquery.query.result_buffer_size`
-: **Type:** integer. **Default:** 200
+: **Type:** integer (1 to 1048576). **Default:** 200
 
-  The maximum number of Arrow record batches to buffer in memory.
+  The maximum number of Arrow record batches to buffer in memory. Must be between 1 and 1048576 (inclusive); values outside this range are rejected with `INVALID_ARGUMENT`.
 
 `bigquery.query.results_format`
 : **Values:** `arrow`, `struct_encoding`, `QUERY_RESULTS_FORMAT_UNSPECIFIED` (case-insensitive). **Default:** `arrow`

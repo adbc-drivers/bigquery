@@ -133,7 +133,10 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 	}
 
 	// N.B. this may assign a job ID. We can't do this above as assigning our own job ID disables the fast path
-	activeJob := st.beginJob(st.cnxn.client, &query.JobIDConfig)
+	activeJob, err := st.beginJob(ctx, client, &query.JobIDConfig)
+	if err != nil {
+		return nil, nil, "", -1, err
+	}
 	defer st.finishJob(ctx, logger, activeJob)
 
 	if job == nil {
@@ -280,8 +283,19 @@ func runQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client,
 	return arrowIterator, enhancer, jobID, totalRows, nil
 }
 
-func runPlainQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client, query *bigquery.Query, alloc memory.Allocator, resultRecordBufferSize int, st *statement) (bigqueryRdr array.RecordReader, totalRows int64, err error) {
-	arrowIterator, schemaEnhancer, jobID, totalRows, err := runQuery(ctx, logger, client, query, false, st)
+func runPlainQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Client, query *bigquery.Query, alloc memory.Allocator, resultRecordBufferSize int, st *statement) (array.RecordReader, int64, error) {
+	if _, err := validatePositiveIntOption(OptionQueryResultBufferSize, int64(resultRecordBufferSize), maxQueryResultBufferSize); err != nil {
+		return nil, -1, err
+	}
+	streamCtx, cancelFn := context.WithCancel(ctx)
+	handedOff := false
+	defer func() {
+		if !handedOff {
+			cancelFn()
+		}
+	}()
+
+	arrowIterator, schemaEnhancer, jobID, totalRows, err := runQuery(streamCtx, logger, client, query, false, st)
 	if err != nil {
 		return nil, -1, err
 	}
@@ -291,48 +305,21 @@ func runPlainQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Cl
 		return nil, -1, err
 	}
 
-	chs := make([]chan arrow.RecordBatch, 1)
-	ctx, cancelFn := context.WithCancel(ctx)
-	ch := make(chan arrow.RecordBatch, resultRecordBufferSize)
-	chs[0] = ch
-
-	defer func() {
-		if err != nil {
-			close(ch)
-			cancelFn()
-		}
-	}()
-
-	result := &reader{
-		refCount:   1,
-		chs:        chs,
-		curChIndex: 0,
-		err:        nil,
-		cancelFn:   cancelFn,
-		schema:     schema,
+	result, err := newStreamingReader(streamCtx, cancelFn, schema, resultRecordBufferSize, func(ctx context.Context, ch chan<- arrow.RecordBatch) error {
+		return pumpRecordBatches(ctx, rdr, ch)
+	})
+	if err != nil {
+		rdr.Release()
+		return nil, -1, err
 	}
-	bigqueryRdr = result
-
-	go streamRecordBatches(ctx, rdr, result, ch)
-	return bigqueryRdr, totalRows, nil
+	handedOff = true
+	return result, totalRows, nil
 }
 
 // streamRecordBatches reads a RecordReader into a channel; it terminates if the supplied context is cancelled.
 func streamRecordBatches(ctx context.Context, source array.RecordReader, result *reader, ch chan arrow.RecordBatch) {
 	defer close(ch)
-	defer source.Release()
-	for source.Next() && ctx.Err() == nil {
-		rec := source.RecordBatch()
-		rec.Retain()
-		select {
-		case ch <- rec:
-		case <-ctx.Done():
-			rec.Release()
-			result.setError(checkContext(ctx, nil))
-			return
-		}
-	}
-	result.setError(checkContext(ctx, source.Err()))
+	result.setError(pumpRecordBatches(ctx, source, ch))
 }
 
 type inlineArrowIterator struct {

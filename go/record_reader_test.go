@@ -29,6 +29,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -40,7 +42,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"golang.org/x/sync/errgroup"
 	bq "google.golang.org/api/bigquery/v2"
 	"google.golang.org/api/option"
 )
@@ -522,84 +523,238 @@ func TestArrowValueToQueryParameterValueInvalidTimestampTimezone(t *testing.T) {
 	}
 }
 
-func TestCleanupRecordReaderWaitsForBlockedWorkerAndDrainsChannel(t *testing.T) {
-	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	defer mem.AssertSize(t, 0)
+func TestPositiveIntOptionValidation(t *testing.T) {
+	ctx := context.Background()
+	cnxn := &connectionImpl{resultRecordBufferSize: 200, prefetchConcurrency: 10}
+	stmt := &statement{resultRecordBufferSize: 200, prefetchConcurrency: 10}
 
-	schema := arrow.NewSchema([]arrow.Field{{Name: "v", Type: arrow.PrimitiveTypes.Int64}}, nil)
-	makeBatch := func(v int64) arrow.RecordBatch {
-		bldr := array.NewRecordBuilder(mem, schema)
-		defer bldr.Release()
-		bldr.Field(0).(*array.Int64Builder).Append(v)
-		return bldr.NewRecordBatch()
+	for _, bad := range []int64{-1, 0, maxQueryResultBufferSize + 1} {
+		requireStatus(t, cnxn.SetOptionInt(ctx, OptionQueryResultBufferSize, bad), adbc.StatusInvalidArgument)
+		requireStatus(t, stmt.SetOptionInt(ctx, OptionQueryResultBufferSize, bad), adbc.StatusInvalidArgument)
 	}
-	batch1 := makeBatch(1)
-	defer batch1.Release()
-	batch2 := makeBatch(2)
-	defer batch2.Release()
+	for _, bad := range []int64{-1, 0} {
+		requireStatus(t, cnxn.SetOptionInt(ctx, OptionQueryPrefetchConcurrency, bad), adbc.StatusInvalidArgument)
+		requireStatus(t, stmt.SetOptionInt(ctx, OptionQueryPrefetchConcurrency, bad), adbc.StatusInvalidArgument)
+	}
+	require.Equal(t, 200, cnxn.resultRecordBufferSize)
+	require.Equal(t, 10, stmt.prefetchConcurrency)
 
-	ch := make(chan arrow.RecordBatch, 1)
-	group, groupCtx := errgroup.WithContext(context.Background())
-	ctx, cancelFn := context.WithCancel(groupCtx)
+	require.NoError(t, cnxn.SetOptionInt(ctx, OptionQueryResultBufferSize, maxQueryResultBufferSize))
+	require.NoError(t, stmt.SetOptionInt(ctx, OptionQueryPrefetchConcurrency, 1))
 
-	workerBlocked := make(chan struct{})
-	workerCancelled := make(chan struct{})
-	allowWorkerExit := make(chan struct{})
-	workerExited := make(chan struct{})
+	_, err := newStreamingReader(ctx, nil, arrow.NewSchema(nil, nil), 0, func(context.Context, chan<- arrow.RecordBatch) error { return nil })
+	requireStatus(t, err, adbc.StatusInvalidArgument)
+}
 
-	group.Go(func() error {
-		defer close(workerExited)
-		batch1.Retain()
-		ch <- batch1
+var int64TestSchema = arrow.NewSchema([]arrow.Field{{Name: "v", Type: arrow.PrimitiveTypes.Int64}}, nil)
 
-		batch2.Retain()
-		close(workerBlocked)
-		select {
-		case ch <- batch2:
-			return errors.New("unexpectedly sent second batch into full channel")
-		case <-ctx.Done():
-			batch2.Release()
-			close(workerCancelled)
-			<-allowWorkerExit
-			return checkContext(ctx, nil)
+type hookRecordReader struct {
+	array.RecordReader
+
+	onNext func(step int) bool
+	step   int
+}
+
+func (r *hookRecordReader) Next() bool {
+	r.step++
+	if r.onNext != nil && !r.onNext(r.step) {
+		return false
+	}
+	return r.RecordReader.Next()
+}
+
+func jsonRecordReader(alloc memory.Allocator, schema *arrow.Schema, jsons ...string) (array.RecordReader, error) {
+	recs := make([]arrow.RecordBatch, 0, len(jsons))
+	defer func() {
+		for _, r := range recs {
+			r.Release()
 		}
-	})
-
-	select {
-	case <-workerBlocked:
-	case <-time.After(5 * time.Second):
-		t.Fatal("worker did not buffer first batch and prepare second send")
-	}
-	require.Len(t, ch, 1)
-
-	cleanupDone := make(chan struct{})
-	go func() {
-		cleanupRecordReader(cancelFn, group, ch)
-		close(cleanupDone)
 	}()
+	for _, j := range jsons {
+		rec, _, err := array.RecordFromJSON(alloc, schema, strings.NewReader(j))
+		if err != nil {
+			return nil, err
+		}
+		recs = append(recs, rec)
+	}
+	return array.NewRecordReader(schema, recs)
+}
 
-	select {
-	case <-workerCancelled:
-	case <-time.After(5 * time.Second):
-		t.Fatal("worker did not observe context cancellation")
-	}
-	select {
-	case <-cleanupDone:
-		t.Fatal("cleanupRecordReader returned before worker exited")
-	default:
+func TestStreamingReaderBackpressureErrorAndRelease(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(t, 0)
+
+	newSource := func(n int) array.RecordReader {
+		src, err := jsonRecordReader(alloc, int64TestSchema, slices.Repeat([]string{`[{"v": 1}]`}, n)...)
+		require.NoError(t, err)
+		return src
 	}
 
-	close(allowWorkerExit)
+	// Exceeding buffer size (5 batches > buffer 1) must stream without deadlock.
+	src := newSource(5)
+	rdr, err := newStreamingReader(context.Background(), nil, int64TestSchema, 1, func(ctx context.Context, ch chan<- arrow.RecordBatch) error {
+		return pumpRecordBatches(ctx, src, ch)
+	})
+	require.NoError(t, err)
+	count := 0
+	for rdr.Next() {
+		count++
+	}
+	require.Equal(t, 5, count)
+	require.NoError(t, rdr.Err())
+	rdr.Release()
+
+	// Mid-stream error propagates without send-on-closed-channel panic or leak.
+	errBoom := errors.New("boom")
+	src = newSource(3)
+	rdr, err = newStreamingReader(context.Background(), nil, int64TestSchema, 1, func(ctx context.Context, ch chan<- arrow.RecordBatch) error {
+		if err := pumpRecordBatches(ctx, src, ch); err != nil {
+			return err
+		}
+		return errBoom
+	})
+	require.NoError(t, err)
+	for rdr.Next() {
+	}
+	require.ErrorIs(t, rdr.Err(), errBoom)
+	rdr.Release()
+
+	// Early Release() while producer is blocked drains buffered batches with 0 leaks.
+	src = newSource(10)
+	rdr, err = newStreamingReader(context.Background(), nil, int64TestSchema, 1, func(ctx context.Context, ch chan<- arrow.RecordBatch) error {
+		return pumpRecordBatches(ctx, src, ch)
+	})
+	require.NoError(t, err)
+	require.True(t, rdr.Next())
+	rdr.Release()
+}
+
+func TestParameterizedRecordReaderDoesNotLookAhead(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(t, 0)
+
+	baseParams, err := jsonRecordReader(alloc, int64TestSchema, `[{"v": 1}]`, `[{"v": 2}]`)
+	require.NoError(t, err)
+
+	allowSecond := make(chan struct{})
+	params := &hookRecordReader{
+		RecordReader: baseParams,
+		onNext: func(step int) bool {
+			if step == 2 {
+				<-allowSecond
+			}
+			return true
+		},
+	}
+
+	execRow := func(_ context.Context, batch arrow.RecordBatch, row int) (array.RecordReader, *arrow.Schema, int64, bool, error) {
+		val := batch.Column(0).(*array.Int64).Value(row) * 10
+		src, err := jsonRecordReader(alloc, int64TestSchema, fmt.Sprintf(`[{"v": %d}]`, val))
+		return src, int64TestSchema, 1, false, err
+	}
+
+	rdr, totalRows, err := newParameterizedRecordReader(context.Background(), params, 1, 1, execRow)
+	require.NoError(t, err)
+	require.Equal(t, int64(-1), totalRows)
+
+	require.True(t, rdr.Next())
+	require.Equal(t, int64(10), rdr.RecordBatch().Column(0).(*array.Int64).Value(0))
+	close(allowSecond)
+
+	require.True(t, rdr.Next())
+	require.Equal(t, int64(20), rdr.RecordBatch().Column(0).(*array.Int64).Value(0))
+	require.False(t, rdr.Next())
+	require.NoError(t, rdr.Err())
+	rdr.Release()
+}
+
+func TestReaderReleaseCancelsInitialReadContext(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(t, 0)
+
+	params, err := jsonRecordReader(alloc, int64TestSchema, `[{"v": 1}]`)
+	require.NoError(t, err)
+
+	blocked := make(chan struct{})
+	execRow := func(ctx context.Context, _ arrow.RecordBatch, _ int) (array.RecordReader, *arrow.Schema, int64, bool, error) {
+		base, err := jsonRecordReader(alloc, int64TestSchema, `[{"v": 42}]`)
+		if err != nil {
+			return nil, nil, -1, false, err
+		}
+		return &hookRecordReader{
+			RecordReader: base,
+			onNext: func(step int) bool {
+				if step == 2 {
+					close(blocked)
+					<-ctx.Done()
+					return false
+				}
+				return true
+			},
+		}, int64TestSchema, 1, false, nil
+	}
+
+	parentCtx, parentCancel := context.WithCancel(context.Background())
+	defer parentCancel()
+	inner, _, err := newParameterizedRecordReader(parentCtx, params, 1, 1, execRow)
+	require.NoError(t, err)
+	wrapped := bindExecutionReader(inner, parentCancel)
+
+	require.True(t, wrapped.Next())
+	<-blocked
+
+	released := make(chan struct{})
+	go func() {
+		defer close(released)
+		wrapped.Release()
+	}()
 	select {
-	case <-cleanupDone:
+	case <-released:
 	case <-time.After(5 * time.Second):
-		t.Fatal("cleanupRecordReader did not return after worker exited")
+		parentCancel()
+		<-released
+		t.Fatal("Release deadlocked waiting for initial source context cancellation")
 	}
-	select {
-	case <-workerExited:
-	default:
-		t.Fatal("worker had not exited when cleanupRecordReader returned")
+}
+
+func TestParameterizedRecordReaderSchemaValidation(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(t, 0)
+
+	// Differing per-job top-level metadata succeeds.
+	params, err := jsonRecordReader(alloc, int64TestSchema, `[{"v": 1}, {"v": 2}]`)
+	require.NoError(t, err)
+	rdr, _, err := newParameterizedRecordReader(context.Background(), params, 1, 1, func(_ context.Context, batch arrow.RecordBatch, row int) (array.RecordReader, *arrow.Schema, int64, bool, error) {
+		val := batch.Column(0).(*array.Int64).Value(row)
+		md := arrow.MetadataFrom(map[string]string{MetadataKeyBigqueryQueryID: fmt.Sprintf("job-%d", val)})
+		s := arrow.NewSchema(int64TestSchema.Fields(), &md)
+		src, err := jsonRecordReader(alloc, s, fmt.Sprintf(`[{"v": %d}]`, val))
+		return src, s, 1, false, err
+	})
+	require.NoError(t, err)
+	count := 0
+	for rdr.Next() {
+		count++
 	}
-	_, open := <-ch
-	require.False(t, open)
+	require.Equal(t, 2, count)
+	require.NoError(t, rdr.Err())
+	rdr.Release()
+
+	// Incompatible column type surfaces StatusInternal without leaking.
+	strSchema := arrow.NewSchema([]arrow.Field{{Name: "v", Type: arrow.BinaryTypes.String}}, nil)
+	params, err = jsonRecordReader(alloc, int64TestSchema, `[{"v": 1}, {"v": 2}]`)
+	require.NoError(t, err)
+	rdr, _, err = newParameterizedRecordReader(context.Background(), params, 1, 1, func(_ context.Context, _ arrow.RecordBatch, row int) (array.RecordReader, *arrow.Schema, int64, bool, error) {
+		if row == 0 {
+			src, err := jsonRecordReader(alloc, int64TestSchema, `[{"v": 10}]`)
+			return src, int64TestSchema, 1, false, err
+		}
+		src, err := jsonRecordReader(alloc, strSchema, `[{"v": "oops"}]`)
+		return src, strSchema, 1, false, err
+	})
+	require.NoError(t, err)
+	require.True(t, rdr.Next())
+	require.False(t, rdr.Next())
+	requireStatus(t, rdr.Err(), adbc.StatusInternal)
+	rdr.Release()
 }

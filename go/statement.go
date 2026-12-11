@@ -27,6 +27,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"strconv"
 	"sync"
 	"time"
@@ -365,10 +366,18 @@ func (st *statement) SetOptionInt(ctx context.Context, key string, value int64) 
 	case OptionQueryJobTimeout:
 		st.queryConfig.JobTimeout = time.Duration(value) * time.Millisecond
 	case OptionQueryResultBufferSize:
-		st.resultRecordBufferSize = int(value)
+		v, err := validatePositiveIntOption(key, value, maxQueryResultBufferSize)
+		if err != nil {
+			return err
+		}
+		st.resultRecordBufferSize = v
 		return nil
 	case OptionQueryPrefetchConcurrency:
-		st.prefetchConcurrency = int(value)
+		v, err := validatePositiveIntOption(key, value, math.MaxInt)
+		if err != nil {
+			return err
+		}
+		st.prefetchConcurrency = v
 		return nil
 	default:
 		return adbc.Error{

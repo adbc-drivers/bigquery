@@ -30,6 +30,7 @@ import (
 
 	cloudbigquery "cloud.google.com/go/bigquery"
 	"github.com/adbc-drivers/driverbase-go/driverbase"
+	"github.com/adbc-drivers/driverbase-go/testutil"
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -347,7 +348,7 @@ func TestRunQueryUsesFreshGeneratedJobID(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, client.Close()) }()
 
-	st := &statement{cnxn: &connectionImpl{client: client, ConnectionImplBase: connectionBaseForCancellationTest()}}
+	st := &statement{}
 	query := client.Query("UPDATE test SET value = 1")
 	configured := query.JobIDConfig
 	ids := make([]string, 2)
@@ -357,6 +358,38 @@ func TestRunQueryUsesFreshGeneratedJobID(t *testing.T) {
 		require.Equal(t, configured, query.JobIDConfig)
 	}
 	require.NotEqual(t, ids[0], ids[1])
+}
+
+func TestBeginExecutionAndCancelJobLifecycle(t *testing.T) {
+	srv := newAcceptedJobServer(t)
+	defer srv.close()
+	client, err := srv.client()
+	require.NoError(t, err)
+	defer testutil.CheckedClose(t, client)
+
+	st := &statement{}
+	ctx1, op1 := st.beginExecution(context.Background())
+	defer st.endExecution(op1)
+	job1, err := st.beginJob(ctx1, client, &cloudbigquery.JobIDConfig{})
+	require.NoError(t, err)
+
+	ctx2, op2 := st.beginExecution(context.Background())
+	defer st.endExecution(op2)
+	require.ErrorIs(t, ctx1.Err(), context.Canceled)
+
+	job2, err := st.beginJob(ctx2, client, &cloudbigquery.JobIDConfig{})
+	require.NoError(t, err)
+	_, err = st.beginJob(ctx1, client, &cloudbigquery.JobIDConfig{})
+	requireStatus(t, err, adbc.StatusCancelled)
+	require.Same(t, job2, st.activeJob)
+
+	job1.markFinished()
+	st.finishJob(ctx1, quietLogger(), job1)
+	job2.markFinished()
+	st.finishJob(ctx2, quietLogger(), job2)
+	require.NoError(t, st.Cancel(context.Background()))
+	_, err = st.beginJob(ctx2, client, &cloudbigquery.JobIDConfig{})
+	requireStatus(t, err, adbc.StatusCancelled)
 }
 
 func connectionBaseForCancellationTest() driverbase.ConnectionImplBase {
