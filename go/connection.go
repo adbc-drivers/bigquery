@@ -903,17 +903,12 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 				Msg:  fmt.Sprintf("[bq] failed to read credential file: %s", err.Error()),
 			}
 		}
-		credType := c.credentialsType
-		if credType == "" {
-			// Auto-detect credential type from the JSON file
-			detected, err := detectCredentialTypeFromJSON(data)
-			if err != nil {
-				return adbc.Error{
-					Code: adbc.StatusInvalidArgument,
-					Msg:  fmt.Sprintf("[bq] failed to detect credential type from file %q: %s", c.credentials, err.Error()),
-				}
+		credType, err := validateCredentialsJSON(data, c.credentialsType)
+		if err != nil {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] invalid credential file %q: %s", c.credentials, err.Error()),
 			}
-			credType = detected
 		}
 		c.credentialsType = credType
 		c.Logger.Debug("Using JSON credential file", "file", c.credentials, "credentialType", string(credType))
@@ -931,16 +926,12 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthCredentials),
 			}
 		}
-		credType := c.credentialsType
-		if credType == "" {
-			detected, err := detectCredentialTypeFromJSON([]byte(c.credentials))
-			if err != nil {
-				return adbc.Error{
-					Code: adbc.StatusInvalidArgument,
-					Msg:  fmt.Sprintf("[bq] failed to detect credential type from JSON: %s", err.Error()),
-				}
+		credType, err := validateCredentialsJSON([]byte(c.credentials), c.credentialsType)
+		if err != nil {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] invalid credentials: %s", err.Error()),
 			}
-			credType = detected
 		}
 		c.credentialsType = credType
 		c.Logger.Debug("Using JSON credential string", "credentialType", string(credType))
@@ -1557,17 +1548,243 @@ func readCredentialFile(filename string) ([]byte, error) {
 	return readBoundedCredential(f)
 }
 
-func detectCredentialTypeFromJSON(data []byte) (option.CredentialsType, error) {
-	var f struct {
-		Type string `json:"type"`
+const (
+	envAllowExternalAccount                                      = "ADBC_DRIVER_BIGQUERY_ALLOW_EXTERNAL_ACCOUNT"
+	envUniverseDomain                                            = "GOOGLE_CLOUD_UNIVERSE_DOMAIN"
+	defaultUniverseDomain                                        = "googleapis.com"
+	credTypeExternalAccountAuthorizedUser option.CredentialsType = "external_account_authorized_user"
+)
+
+var (
+	universeDomainRe    = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$`)
+	endpointURLRe       = regexp.MustCompile(`^https://([a-z0-9.-]+)(?::443)?(/[^\x00-\x20\x7f\\?#]*)$`)
+	endpointRegionRe    = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	endpointPSCRe       = regexp.MustCompile(`^[a-z][a-z0-9]{0,19}$`)
+	impersonationPathRe = regexp.MustCompile(`^/v1/projects/(?:-|[a-zA-Z0-9][a-zA-Z0-9-]{0,62})/serviceAccounts/(?:[0-9]+|[a-zA-Z0-9._+-]+(?:@|%40)[a-zA-Z0-9.-]+):generateAccessToken$`)
+)
+
+// credentialEnvelope mirrors the JSON struct tags parsed by cloud.google.com/go/auth
+// and golang.org/x/oauth2/google so encoding/json resolves fields identically.
+// SourceCredentials uses a pointer struct (matching golang.org/x/oauth2/google) so
+// repeated case-folded keys merge rather than dropping earlier fields.
+type credentialEnvelope struct {
+	Type                           string              `json:"type"`
+	Web                            *json.RawMessage    `json:"web"`
+	Installed                      *json.RawMessage    `json:"installed"`
+	TokenURI                       string              `json:"token_uri"`
+	TokenURL                       string              `json:"token_url"`
+	ServiceAccountImpersonationURL string              `json:"service_account_impersonation_url"`
+	UniverseDomain                 string              `json:"universe_domain"`
+	SourceCredentials              *credentialEnvelope `json:"source_credentials"`
+}
+
+func configuredUniverseDomain() (string, []string, error) {
+	u := os.Getenv(envUniverseDomain)
+	if u == "" {
+		return defaultUniverseDomain, []string{defaultUniverseDomain}, nil
 	}
-	if err := json.Unmarshal(data, &f); err != nil {
-		return "", fmt.Errorf("parse credential JSON: %w", err)
+	if len(u) > 253 || !universeDomainRe.MatchString(u) {
+		return "", nil, fmt.Errorf("invalid %s environment variable", envUniverseDomain)
 	}
-	if f.Type == "" {
-		return "", fmt.Errorf("missing 'type' field in credential JSON")
+	if u == defaultUniverseDomain {
+		return defaultUniverseDomain, []string{defaultUniverseDomain}, nil
 	}
-	return option.CredentialsType(f.Type), nil
+	return u, []string{u, defaultUniverseDomain}, nil
+}
+
+func validateUniverseDomain(raw, expected string) error {
+	if raw != "" && raw != expected {
+		return errors.New("credential JSON 'universe_domain' does not match configured universe domain")
+	}
+	return nil
+}
+
+func allowExternalAccountCredentials() bool {
+	allowed, err := strconv.ParseBool(os.Getenv(envAllowExternalAccount))
+	return err == nil && allowed
+}
+
+func splitEndpointURL(raw string) (string, string, bool) {
+	m := endpointURLRe.FindStringSubmatch(raw)
+	if m == nil {
+		return "", "", false
+	}
+	return m[1], m[2], true
+}
+
+func isServiceEndpointHost(host, service, universe string) bool {
+	if host == service+"."+universe || host == service+".mtls."+universe {
+		return true
+	}
+	if rem, ok := strings.CutPrefix(host, service+"."); ok {
+		if region, ok := strings.CutSuffix(rem, ".rep."+universe); ok && endpointRegionRe.MatchString(region) {
+			return true
+		}
+		if region, ok := strings.CutSuffix(rem, ".rep.mtls."+universe); ok && endpointRegionRe.MatchString(region) {
+			return true
+		}
+	}
+	if rem, ok := strings.CutPrefix(host, service+"-"); ok {
+		if psc, ok := strings.CutSuffix(rem, ".p."+universe); ok && endpointPSCRe.MatchString(psc) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesServiceEndpointHost(host, service string, allowedUniverses []string) bool {
+	for _, u := range allowedUniverses {
+		if isServiceEndpointHost(host, service, u) {
+			return true
+		}
+	}
+	return false
+}
+
+func validateTokenURI(raw string, allowedUniverses []string) error {
+	host, path, ok := splitEndpointURL(raw)
+	if !ok {
+		return errors.New("invalid 'token_uri' in credential JSON")
+	}
+	if host == "accounts.google.com" && path == "/o/oauth2/token" {
+		return nil
+	}
+	if path == "/token" && matchesServiceEndpointHost(host, "oauth2", allowedUniverses) {
+		return nil
+	}
+	return errors.New("invalid 'token_uri' in credential JSON")
+}
+
+func validateSTSTokenURL(raw string, allowedUniverses []string, allowOAuthTokenPath bool) error {
+	host, path, ok := splitEndpointURL(raw)
+	if !ok || (path != "/v1/token" && (!allowOAuthTokenPath || path != "/v1/oauthtoken")) {
+		return errors.New("invalid 'token_url' in credential JSON")
+	}
+	if matchesServiceEndpointHost(host, "sts", allowedUniverses) {
+		return nil
+	}
+	return errors.New("invalid 'token_url' in credential JSON")
+}
+
+func validateImpersonationURL(raw string, allowedUniverses []string) error {
+	host, path, ok := splitEndpointURL(raw)
+	if !ok || strings.Contains(path, "..") || !impersonationPathRe.MatchString(path) || !matchesServiceEndpointHost(host, "iamcredentials", allowedUniverses) {
+		return errors.New("invalid 'service_account_impersonation_url' in credential JSON")
+	}
+	return nil
+}
+
+func validateSourceCredentials(src *credentialEnvelope, expectedUniverse string, allowedUniverses []string) error {
+	if src.Type == "" {
+		return errors.New("missing 'type' field in 'source_credentials'")
+	}
+	credType := option.CredentialsType(src.Type)
+	switch credType {
+	case option.ServiceAccount, option.AuthorizedUser, credTypeExternalAccountAuthorizedUser:
+	default:
+		return errors.New("unsupported credential type in 'source_credentials'")
+	}
+	if err := validateUniverseDomain(src.UniverseDomain, expectedUniverse); err != nil {
+		return err
+	}
+	switch credType {
+	case option.ServiceAccount, option.AuthorizedUser:
+		if src.TokenURI != "" {
+			return validateTokenURI(src.TokenURI, allowedUniverses)
+		}
+		return nil
+	default:
+		if src.TokenURL == "" {
+			return errors.New("missing 'token_url' field in credential JSON")
+		}
+		return validateSTSTokenURL(src.TokenURL, allowedUniverses, true)
+	}
+}
+
+func validateCredentialsJSON(data []byte, expectedType option.CredentialsType) (option.CredentialsType, error) {
+	var cred credentialEnvelope
+	if err := json.Unmarshal(data, &cred); err != nil {
+		return "", errors.New("invalid credential JSON")
+	}
+	// Reject OAuth client_credentials.json shapes ("web" / "installed"), which
+	// Google auth SDKs check before dispatching on "type".
+	if cred.Web != nil || cred.Installed != nil {
+		return "", errors.New("unsupported credential type in credential JSON")
+	}
+	if cred.Type == "" {
+		return "", errors.New("missing 'type' field in credential JSON")
+	}
+
+	credType := option.CredentialsType(cred.Type)
+	switch credType {
+	case option.ServiceAccount,
+		option.AuthorizedUser,
+		credTypeExternalAccountAuthorizedUser,
+		option.ImpersonatedServiceAccount,
+		option.ExternalAccount:
+	default:
+		return "", errors.New("unsupported credential type in credential JSON")
+	}
+
+	if expectedType != "" && credType != expectedType {
+		return "", fmt.Errorf("credential JSON has type %q, expected %q", credType, expectedType)
+	}
+
+	expectedUniverse, allowedUniverses, err := configuredUniverseDomain()
+	if err != nil {
+		return "", err
+	}
+	if err := validateUniverseDomain(cred.UniverseDomain, expectedUniverse); err != nil {
+		return "", err
+	}
+
+	switch credType {
+	case option.ServiceAccount, option.AuthorizedUser:
+		if cred.TokenURI != "" {
+			if err := validateTokenURI(cred.TokenURI, allowedUniverses); err != nil {
+				return "", err
+			}
+		}
+	case credTypeExternalAccountAuthorizedUser:
+		if cred.TokenURL == "" {
+			return "", errors.New("missing 'token_url' field in credential JSON")
+		}
+		if err := validateSTSTokenURL(cred.TokenURL, allowedUniverses, true); err != nil {
+			return "", err
+		}
+	case option.ImpersonatedServiceAccount:
+		if cred.ServiceAccountImpersonationURL == "" {
+			return "", errors.New("missing 'service_account_impersonation_url' field in credential JSON")
+		}
+		if err := validateImpersonationURL(cred.ServiceAccountImpersonationURL, allowedUniverses); err != nil {
+			return "", err
+		}
+		if cred.SourceCredentials == nil {
+			return "", errors.New("missing 'source_credentials' field in credential JSON")
+		}
+		if err := validateSourceCredentials(cred.SourceCredentials, expectedUniverse, allowedUniverses); err != nil {
+			return "", err
+		}
+	case option.ExternalAccount:
+		if !allowExternalAccountCredentials() || expectedType != option.ExternalAccount {
+			return "", fmt.Errorf(
+				"external_account JSON credentials require setting %s=true before process startup and %s=%s (or use Application Default Credentials via GOOGLE_APPLICATION_CREDENTIALS)",
+				envAllowExternalAccount, OptionAuthCredentialsType, option.ExternalAccount,
+			)
+		}
+		if cred.TokenURL != "" {
+			if err := validateSTSTokenURL(cred.TokenURL, allowedUniverses, false); err != nil {
+				return "", err
+			}
+		}
+		if cred.ServiceAccountImpersonationURL != "" {
+			if err := validateImpersonationURL(cred.ServiceAccountImpersonationURL, allowedUniverses); err != nil {
+				return "", err
+			}
+		}
+	}
+
+	return credType, nil
 }
 
 func canonicalTableType(kind string) string {

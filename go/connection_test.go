@@ -554,6 +554,9 @@ func testServiceAccountJSON(t *testing.T) []byte {
 }
 
 func TestNewClientCredentialFileErrorsAndDebugLogs(t *testing.T) {
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	t.Setenv("ADBC_DRIVER_BIGQUERY_ALLOW_EXTERNAL_ACCOUNT", "")
+
 	const (
 		inlineJSONMarker      = "inline-json-marker"
 		multilineMarker       = "multiline-marker"
@@ -574,6 +577,12 @@ func TestNewClientCredentialFileErrorsAndDebugLogs(t *testing.T) {
 
 	invalidJSONFile := filepath.Join(t.TempDir(), "invalid-json.json")
 	require.NoError(t, os.WriteFile(invalidJSONFile, []byte(`not-json`), 0o600))
+
+	externalAcctFile := filepath.Join(t.TempDir(), "ext-acct.json")
+	require.NoError(t, os.WriteFile(externalAcctFile, []byte(`{"type":"external_account","token_url":"https://sts.googleapis.com/v1/token"}`), 0o600))
+
+	badTokenURIFile := filepath.Join(t.TempDir(), "bad-uri.json")
+	require.NoError(t, os.WriteFile(badTokenURIFile, []byte(`{"type":"service_account","token_uri":"https://bad-host.example/token"}`), 0o600))
 
 	oversizedFile := filepath.Join(t.TempDir(), "large-cred.json")
 	require.NoError(t, os.WriteFile(oversizedFile, bytes.Repeat([]byte("a"), maxCredentialSize+1), 0o600))
@@ -693,7 +702,53 @@ func TestNewClientCredentialFileErrorsAndDebugLogs(t *testing.T) {
 			name:        "invalid JSON file with auto-detected credential type",
 			authType:    OptionValueAuthTypeJSONCredentialFile,
 			credentials: invalidJSONFile,
-			wantErrSubs: []string{"failed to detect credential type from file", "invalid-json.json"},
+			wantErrSubs: []string{"invalid credential file", "invalid-json.json", "invalid credential JSON"},
+			forbidden:   "not-json",
+		},
+		{
+			name:            "mismatched explicit credential type in file",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     externalAcctFile,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"invalid credential file", "ext-acct.json", `has type "external_account", expected "service_account"`},
+		},
+		{
+			name:            "invalid token_uri in file with explicit credential type",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     badTokenURIFile,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"invalid credential file", "bad-uri.json", "invalid 'token_uri'"},
+			forbidden:       "bad-host.example",
+		},
+		{
+			name:            "mismatched explicit credential type in JSON string",
+			authType:        OptionValueAuthTypeJSONCredentialString,
+			credentials:     `{"type":"authorized_user"}`,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"invalid credentials:", `has type "authorized_user", expected "service_account"`},
+		},
+		{
+			name:            "disallowed external_account in JSON string",
+			authType:        OptionValueAuthTypeJSONCredentialString,
+			credentials:     `{"type":"external_account","token_url":"https://sts.googleapis.com/v1/token"}`,
+			credentialsType: option.ExternalAccount,
+			wantErrSubs:     []string{"invalid credentials:", "ADBC_DRIVER_BIGQUERY_ALLOW_EXTERNAL_ACCOUNT"},
+		},
+		{
+			name:            "malformed JSON string with explicit credential type omits content",
+			authType:        OptionValueAuthTypeJSONCredentialString,
+			credentials:     `marker-inline-bad-json`,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"invalid credentials:", "invalid credential JSON"},
+			forbidden:       "marker-inline-bad-json",
+		},
+		{
+			name:            "invalid token_uri in JSON string with explicit credential type omits URL",
+			authType:        OptionValueAuthTypeJSONCredentialString,
+			credentials:     `{"type":"service_account","token_uri":"https://inline-bad-host.example/token"}`,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"invalid credentials:", "invalid 'token_uri'"},
+			forbidden:       "inline-bad-host.example",
 		},
 		{
 			name:            "oversized file with explicit credential type",
@@ -918,4 +973,203 @@ func TestReadCredentialFileBoundsAndMode(t *testing.T) {
 		err = unwrapCredentialFileError(&os.PathError{Op: "open", Path: "/private/cred.json"})
 		require.EqualError(t, err, "unexpected I/O error")
 	})
+}
+
+func TestValidateCredentialsJSONValid(t *testing.T) {
+	const validImpURL = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@proj.iam.gserviceaccount.com:generateAccessToken"
+
+	t.Run("service_account_token_uris", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("ADBC_DRIVER_BIGQUERY_ALLOW_EXTERNAL_ACCOUNT", "")
+
+		validTokenURIs := []string{
+			"https://oauth2.googleapis.com/token",
+			"https://accounts.google.com/o/oauth2/token",
+			"https://oauth2.mtls.googleapis.com:443/token",
+			"https://oauth2.us-central1.rep.googleapis.com/token",
+			"https://oauth2.us-central1.rep.mtls.googleapis.com/token",
+			"https://oauth2-mypsc1.p.googleapis.com/token",
+		}
+		for _, uri := range validTokenURIs {
+			got, err := validateCredentialsJSON([]byte(`{"type":"service_account","token_uri":"`+uri+`"}`), "")
+			require.NoError(t, err, "uri=%s", uri)
+			require.Equal(t, option.ServiceAccount, got)
+		}
+	})
+
+	t.Run("impersonation_urls", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("ADBC_DRIVER_BIGQUERY_ALLOW_EXTERNAL_ACCOUNT", "")
+
+		validImpURLs := []string{
+			validImpURL,
+			"https://iamcredentials.googleapis.com/v1/projects/my-proj/serviceAccounts/sa%40proj.iam.gserviceaccount.com:generateAccessToken",
+			"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/123456789012345678901:generateAccessToken",
+			"https://iamcredentials.us-central1.rep.googleapis.com/v1/projects/-/serviceAccounts/sa@proj.iam.gserviceaccount.com:generateAccessToken",
+			"https://iamcredentials-mypsc1.p.googleapis.com/v1/projects/-/serviceAccounts/sa@proj.iam.gserviceaccount.com:generateAccessToken",
+		}
+		for _, u := range validImpURLs {
+			payload := `{"type":"impersonated_service_account","service_account_impersonation_url":"` + u + `","source_credentials":{"type":"service_account"}}`
+			got, err := validateCredentialsJSON([]byte(payload), option.ImpersonatedServiceAccount)
+			require.NoError(t, err, "url=%s", u)
+			require.Equal(t, option.ImpersonatedServiceAccount, got)
+		}
+	})
+
+	cases := []struct {
+		name         string
+		payload      string
+		expectedType option.CredentialsType
+		universeEnv  string
+		allowExtEnv  string
+		wantType     option.CredentialsType
+	}{
+		{"sa_omitted_uri", `{"type":"service_account"}`, option.ServiceAccount, "", "", option.ServiceAccount},
+		{"sa_explicit_gdu_env", `{"type":"service_account","universe_domain":"googleapis.com","token_uri":"https://oauth2.googleapis.com/token"}`, "", "googleapis.com", "", option.ServiceAccount},
+		{"sa_custom_universe", `{"type":"service_account","universe_domain":"example.com","token_uri":"https://oauth2.example.com/token"}`, "", "example.com", "", option.ServiceAccount},
+		{"sa_custom_universe_gdu_endpoint", `{"type":"service_account","universe_domain":"example.com","token_uri":"https://oauth2.googleapis.com/token"}`, "", "example.com", "", option.ServiceAccount},
+		{"au_omitted_uri", `{"type":"authorized_user"}`, "", "", "", option.AuthorizedUser},
+		{"au_valid_uri", `{"type":"authorized_user","token_uri":"https://oauth2.googleapis.com/token"}`, option.AuthorizedUser, "", "", option.AuthorizedUser},
+		{"eaau_oauthtoken", `{"type":"external_account_authorized_user","token_url":"https://sts.googleapis.com/v1/oauthtoken"}`, "", "", "", credTypeExternalAccountAuthorizedUser},
+		{"eaau_v1_token", `{"type":"external_account_authorized_user","token_url":"https://sts.googleapis.com/v1/token"}`, "", "", "", credTypeExternalAccountAuthorizedUser},
+		{"imp_au_source", `{"type":"impersonated_service_account","service_account_impersonation_url":"` + validImpURL + `","source_credentials":{"type":"authorized_user","token_uri":"https://oauth2.googleapis.com/token"}}`, "", "", "", option.ImpersonatedServiceAccount},
+		{"imp_eaau_source", `{"type":"impersonated_service_account","service_account_impersonation_url":"` + validImpURL + `","source_credentials":{"type":"external_account_authorized_user","token_url":"https://sts.googleapis.com/v1/oauthtoken"}}`, "", "", "", option.ImpersonatedServiceAccount},
+		{"ext_opted_in_omitted_url", `{"type":"external_account"}`, option.ExternalAccount, "", "true", option.ExternalAccount},
+		{"ext_opted_in_default_and_imp", `{"type":"external_account","token_url":"https://sts.googleapis.com/v1/token","service_account_impersonation_url":"` + validImpURL + `"}`, option.ExternalAccount, "", "true", option.ExternalAccount},
+		{"ext_opted_in_regional_mtls", `{"type":"external_account","token_url":"https://sts.us-central1.rep.mtls.googleapis.com/v1/token"}`, option.ExternalAccount, "", "true", option.ExternalAccount},
+		{"ext_opted_in_psc", `{"type":"external_account","token_url":"https://sts-mypsc1.p.googleapis.com/v1/token"}`, option.ExternalAccount, "", "true", option.ExternalAccount},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.universeEnv)
+			t.Setenv("ADBC_DRIVER_BIGQUERY_ALLOW_EXTERNAL_ACCOUNT", tc.allowExtEnv)
+			got, err := validateCredentialsJSON([]byte(tc.payload), tc.expectedType)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantType, got)
+		})
+	}
+}
+
+func TestValidateCredentialsJSONRejectsInvalid(t *testing.T) {
+	const validImpURL = "https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@proj.iam.gserviceaccount.com:generateAccessToken"
+
+	t.Run("invalid_token_uris", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("ADBC_DRIVER_BIGQUERY_ALLOW_EXTERNAL_ACCOUNT", "")
+
+		badURIs := []string{
+			"http://oauth2.googleapis.com/token",
+			"https://example.com/token",
+			"https://oauth2xgoogleapis.com/token",
+			"https://storage.googleapis.com/token",
+			"https://oauth2.googleapis.com.example.com/token",
+			"https://oauth2.googleapis.com@example.com/token",
+			"https://oauth2.googleapis.com:/token",
+			"https://oauth2.googleapis.com:8443/token",
+			"https://oauth2.googleapis.com/token?x=1#frag",
+			"https://oauth2.googleapis.com/v1/token",
+			"https://oauth2.example.com/token",
+		}
+		for _, uri := range badURIs {
+			_, err := validateCredentialsJSON([]byte(`{"type":"service_account","token_uri":"`+uri+`"}`), "")
+			require.EqualError(t, err, "invalid 'token_uri' in credential JSON", "uri=%s", uri)
+		}
+		_, err := validateCredentialsJSON([]byte(`{"type":"authorized_user","token_uri":"https://example.com/token"}`), "")
+		require.EqualError(t, err, "invalid 'token_uri' in credential JSON")
+	})
+
+	t.Run("invalid_sts_token_urls", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("ADBC_DRIVER_BIGQUERY_ALLOW_EXTERNAL_ACCOUNT", "true")
+
+		badURLs := []string{
+			"https://stsxgoogleapis.com/v1/token",
+			"https://other.example/v1/token",
+			"http://sts.googleapis.com/v1/token",
+			"https://sts.-bad.rep.mtls.googleapis.com/v1/token",
+			"https://sts-1bad.p.googleapis.com/v1/token",
+			"https://sts.googleapis.com/v1/oauthtoken",
+		}
+		for _, u := range badURLs {
+			_, err := validateCredentialsJSON([]byte(`{"type":"external_account","token_url":"`+u+`"}`), option.ExternalAccount)
+			require.EqualError(t, err, "invalid 'token_url' in credential JSON", "url=%s", u)
+		}
+	})
+
+	t.Run("invalid_impersonation_urls", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+		t.Setenv("ADBC_DRIVER_BIGQUERY_ALLOW_EXTERNAL_ACCOUNT", "")
+
+		badURLs := []string{
+			"https://iamcredentialsxgoogleapis.com/v1/projects/-/serviceAccounts/sa@proj.iam.gserviceaccount.com:generateAccessToken",
+			"https://storage.googleapis.com/v1/projects/-/serviceAccounts/sa@proj.iam.gserviceaccount.com:generateAccessToken",
+			"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@..proj.iam.gserviceaccount.com:generateAccessToken",
+			"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa%2fother@proj.iam.gserviceaccount.com:generateAccessToken",
+			"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/sa@proj.iam.gserviceaccount.com:signBlob",
+		}
+		for _, u := range badURLs {
+			payload := `{"type":"impersonated_service_account","service_account_impersonation_url":"` + u + `","source_credentials":{"type":"service_account"}}`
+			_, err := validateCredentialsJSON([]byte(payload), "")
+			require.EqualError(t, err, "invalid 'service_account_impersonation_url' in credential JSON", "url=%s", u)
+		}
+	})
+
+	cases := []struct {
+		name         string
+		payload      string
+		expectedType option.CredentialsType
+		universeEnv  string
+		allowExtEnv  string
+		wantErrSubs  []string
+		forbidden    string
+	}{
+		{"malformed_syntax", `marker-not-json`, "", "", "", []string{"invalid credential JSON"}, "marker-not-json"},
+		{"trailing_tokens", `{"type":"service_account"}{}`, "", "", "", []string{"invalid credential JSON"}, ""},
+		{"json_array", `[]`, "", "", "", []string{"invalid credential JSON"}, ""},
+		{"non_string_type", `{"type":123}`, "", "", "", []string{"invalid credential JSON"}, ""},
+		{"json_null", `null`, "", "", "", []string{"missing 'type' field"}, ""},
+		{"gdch_rejected", `{"type":"gdch_service_account"}`, "", "", "", []string{"unsupported credential type"}, "gdch_service_account"},
+		{"polyglot_web", `{"type":"service_account","web":{"token_uri":"https://other.example/token"}}`, "", "", "", []string{"unsupported credential type"}, "other.example"},
+		{"polyglot_installed", `{"type":"service_account","installed":{"token_uri":"https://other.example/token"}}`, "", "", "", []string{"unsupported credential type"}, "other.example"},
+		{"unknown_type_no_echo", `{"type":"custom-type-marker"}`, option.ServiceAccount, "", "", []string{"unsupported credential type"}, "custom-type-marker"},
+		{"mismatched_type", `{"type":"external_account"}`, option.ServiceAccount, "", "", []string{`credential JSON has type "external_account", expected "service_account"`}, ""},
+		{"ext_env_unset", `{"type":"external_account"}`, option.ExternalAccount, "", "", []string{"ADBC_DRIVER_BIGQUERY_ALLOW_EXTERNAL_ACCOUNT", "GOOGLE_APPLICATION_CREDENTIALS"}, ""},
+		{"ext_env_invalid", `{"type":"external_account"}`, option.ExternalAccount, "", "invalid", []string{"ADBC_DRIVER_BIGQUERY_ALLOW_EXTERNAL_ACCOUNT"}, ""},
+		{"ext_env_false", `{"type":"external_account"}`, option.ExternalAccount, "", "false", []string{"ADBC_DRIVER_BIGQUERY_ALLOW_EXTERNAL_ACCOUNT"}, ""},
+		{"ext_auto_detect", `{"type":"external_account"}`, "", "", "true", []string{"ADBC_DRIVER_BIGQUERY_ALLOW_EXTERNAL_ACCOUNT", "bigquery.auth.credentials_type=external_account"}, ""},
+		{"ext_bad_imp_url", `{"type":"external_account","token_url":"https://sts.googleapis.com/v1/token","service_account_impersonation_url":"https://other.example/v1/projects/-/serviceAccounts/sa@proj.iam.gserviceaccount.com:generateAccessToken"}`, option.ExternalAccount, "", "true", []string{"invalid 'service_account_impersonation_url'"}, "other.example"},
+		{"eaau_missing_token_url", `{"type":"external_account_authorized_user"}`, "", "", "", []string{"missing 'token_url'"}, ""},
+		{"eaau_bad_token_url", `{"type":"external_account_authorized_user","token_url":"https://other.example/v1/oauthtoken"}`, "", "", "", []string{"invalid 'token_url'"}, "other.example"},
+		{"imp_missing_url", `{"type":"impersonated_service_account","source_credentials":{"type":"service_account"}}`, "", "", "", []string{"missing 'service_account_impersonation_url'"}, ""},
+		{"imp_missing_source", `{"type":"impersonated_service_account","service_account_impersonation_url":"` + validImpURL + `"}`, "", "", "", []string{"missing 'source_credentials'"}, ""},
+		{"imp_null_source", `{"type":"impersonated_service_account","service_account_impersonation_url":"` + validImpURL + `","source_credentials":null}`, "", "", "", []string{"missing 'source_credentials'"}, ""},
+		{"imp_empty_source", `{"type":"impersonated_service_account","service_account_impersonation_url":"` + validImpURL + `","source_credentials":{}}`, "", "", "", []string{"missing 'type' field in 'source_credentials'"}, ""},
+		{"imp_ext_source_with_opt_in", `{"type":"impersonated_service_account","service_account_impersonation_url":"` + validImpURL + `","source_credentials":{"type":"external_account"}}`, "", "", "true", []string{"unsupported credential type in 'source_credentials'"}, ""},
+		{"imp_nested_imp", `{"type":"impersonated_service_account","service_account_impersonation_url":"` + validImpURL + `","source_credentials":{"type":"impersonated_service_account","service_account_impersonation_url":"` + validImpURL + `","source_credentials":{"type":"service_account"}}}`, "", "", "", []string{"unsupported credential type in 'source_credentials'"}, ""},
+		{"imp_source_bad_universe", `{"type":"impersonated_service_account","service_account_impersonation_url":"` + validImpURL + `","source_credentials":{"type":"service_account","universe_domain":"example.com"}}`, "", "", "", []string{"'universe_domain'"}, "example.com"},
+		{"imp_source_missing_eaau_url", `{"type":"impersonated_service_account","service_account_impersonation_url":"` + validImpURL + `","source_credentials":{"type":"external_account_authorized_user"}}`, "", "", "", []string{"missing 'token_url'"}, ""},
+		{"imp_source_bad_eaau_url", `{"type":"impersonated_service_account","service_account_impersonation_url":"` + validImpURL + `","source_credentials":{"type":"external_account_authorized_user","token_url":"https://other.example/v1/oauthtoken"}}`, "", "", "", []string{"invalid 'token_url'"}, "other.example"},
+		{"imp_dup_source_merge", `{"type":"impersonated_service_account","service_account_impersonation_url":"` + validImpURL + `","source_credentials":{"type":"service_account","token_uri":"https://other.example/token"},"SOURCE_CREDENTIALS":{"type":"service_account"}}`, "", "", "", []string{"invalid 'token_uri'"}, "other.example"},
+		{"unicode_kelvin_token_uri", "{\"type\":\"service_account\",\"to\u212Aen_uri\":\"https://other.example/token\"}", "", "", "", []string{"invalid 'token_uri'"}, "other.example"},
+		{"dup_case_token_uri", `{"type":"service_account","token_uri":"https://oauth2.googleapis.com/token","TOKEN_URI":"https://other.example/token"}`, "", "", "", []string{"invalid 'token_uri'"}, "other.example"},
+		{"unicode_long_s_source", "{\"type\":\"impersonated_service_account\",\"service_account_impersonation_url\":\"" + validImpURL + "\",\"\u017Fource_credentials\":{\"type\":\"external_account\"}}", "", "", "", []string{"unsupported credential type in 'source_credentials'"}, ""},
+		{"universe_case_mismatch", `{"type":"service_account","universe_domain":"GoogleAPIs.com"}`, "", "", "", []string{"'universe_domain'"}, "GoogleAPIs.com"},
+		{"universe_wrong_under_gdu", `{"type":"service_account","universe_domain":"example.com"}`, "", "", "", []string{"'universe_domain'"}, "example.com"},
+		{"universe_env_malformed", `{"type":"service_account"}`, "", "not a valid domain!", "", []string{"GOOGLE_CLOUD_UNIVERSE_DOMAIN"}, "not a valid domain!"},
+		{"universe_env_overlong", `{"type":"service_account"}`, "", strings.Repeat("a.", 127) + "com", "", []string{"GOOGLE_CLOUD_UNIVERSE_DOMAIN"}, ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", tc.universeEnv)
+			t.Setenv("ADBC_DRIVER_BIGQUERY_ALLOW_EXTERNAL_ACCOUNT", tc.allowExtEnv)
+			_, err := validateCredentialsJSON([]byte(tc.payload), tc.expectedType)
+			require.Error(t, err)
+			for _, sub := range tc.wantErrSubs {
+				require.Contains(t, err.Error(), sub)
+			}
+			if tc.forbidden != "" {
+				require.NotContains(t, err.Error(), tc.forbidden)
+			}
+		})
+	}
 }

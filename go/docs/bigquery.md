@@ -159,12 +159,14 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 `bigquery.auth.credentials`
 : **Type:** string. **Default:** (empty) **URI Parameter:** `AuthCredentials`
 
-  If using `json_credential_string` authentication, then this is the JSON blob containing the credentials. If using `json_credential_file`, then it is the path to the credentials file. This option is write-only and cannot be read back via `GetOption`.
+  If using `json_credential_string` authentication, then this is the JSON blob containing the credentials. If using `json_credential_file`, then it is the path to the credentials file. Credential files must be regular files up to 1 MiB (the same 1 MiB limit applies to inline JSON strings), and token/impersonation endpoints and `universe_domain` values in JSON credentials are validated against Google API endpoints (or `GOOGLE_CLOUD_UNIVERSE_DOMAIN` if set before process startup). This option is write-only and cannot be read back via `GetOption`.
 
 `bigquery.auth.credentials_type`
 : **Values:** `service_account`, `authorized_user`, `impersonated_service_account`, `external_account`. **Default:** (empty)
 
-  If using `json_credential_string` or `json_credential_file` authentication, this is the type of the credentials contained within. If not specified, it will be detected.
+  If using `json_credential_string` or `json_credential_file` authentication, this is the type of the credentials contained within. If specified, it must match the `"type"` field in the JSON payload; if omitted, `service_account`, `authorized_user`, `external_account_authorized_user`, and `impersonated_service_account` payloads are detected automatically.
+
+  `external_account` JSON configurations (whose `credential_source` may read files, fetch URLs, or run executables) are rejected by default in `json_credential_file` and `json_credential_string` modes. To opt in, set `ADBC_DRIVER_BIGQUERY_ALLOW_EXTERNAL_ACCOUNT=true` before process startup and explicitly set `bigquery.auth.credentials_type=external_account` (since `bigquery.auth.credentials_type` has no URI query parameter, URI-based connections must pass this option alongside the URI, or use Application Default Credentials with `OAuthType=0` and `GOOGLE_APPLICATION_CREDENTIALS`).
 
 `bigquery.auth.client_id`
 : **Type:** string. **Default:** (empty) **URI Parameter:** `AuthClientId`
