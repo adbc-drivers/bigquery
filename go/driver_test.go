@@ -822,6 +822,157 @@ func (suite *BigQueryTests) TestBulkInsertWrite() {
 	suite.Equal([]string{"one", "two", "three", "four", "five", "six"}, results)
 }
 
+func (suite *BigQueryTests) TestBulkIngestTargetCatalog() {
+	schema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+	}, nil)
+
+	queryIDs := func(table string) []int64 {
+		suite.T().Helper()
+		suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, fmt.Sprintf("SELECT id FROM `%s.%s` ORDER BY id ASC", suite.Quirks.schemaName, table)))
+		rdr, _, err := suite.stmt.ExecuteQuery(suite.ctx)
+		suite.Require().NoError(err)
+		defer rdr.Release()
+
+		var ids []int64
+		for rdr.Next() {
+			batch := rdr.RecordBatch()
+			col := batch.Column(0).(*array.Int64)
+			for i := range int(batch.NumRows()) {
+				ids = append(ids, col.Value(i))
+			}
+		}
+		suite.Require().NoError(rdr.Err())
+		return ids
+	}
+
+	nonexistentProject := fmt.Sprintf("adbc-nonexistent-%s", uuid.New().String()[:8])
+
+	for _, method := range []string{driver.OptionValueBulkIngestMethodLoad, driver.OptionValueBulkIngestMethodStorageWrite} {
+		suite.Run(method, func() {
+			// Seed a table in the initial project so replace-mode attempts against
+			// another catalog prove the initial project's table is not dropped or overwritten.
+			seedTable := "bulk_ingest_catalog_seed_" + method
+			seedRec := testutil.RecordFromJSON(suite.T(), suite.Quirks.Alloc(), schema, `[{"id": 1}]`)
+			defer seedRec.Release()
+			suite.Require().NoError(suite.Quirks.CreateSampleTable(seedTable, seedRec))
+
+			suite.Run("SetCurrentCatalog targets switched project", func() {
+				cnxn, err := suite.db.Open(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), cnxn, suite.ctx)
+
+				suite.Require().NoError(cnxn.(adbc.GetSetOptionsWithContext).SetOption(suite.ctx, adbc.OptionKeyCurrentCatalog, nonexistentProject))
+
+				stmt, err := cnxn.NewStatement(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), stmt, suite.ctx)
+
+				rec := testutil.RecordFromJSON(suite.T(), suite.Quirks.Alloc(), schema, `[{"id": 99}]`)
+				defer rec.Release()
+				suite.Require().NoError(stmt.Bind(suite.ctx, rec))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionBulkIngestMethod, method))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestTargetTable, seedTable))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestMode, adbc.OptionValueIngestModeReplace))
+
+				_, err = stmt.ExecuteUpdate(suite.ctx)
+				suite.Require().ErrorContains(err, "create table")
+				suite.Equal([]int64{1}, queryIDs(seedTable))
+			})
+
+			suite.Run("statement default_project_id targets overridden project", func() {
+				stmt, err := suite.cnxn.NewStatement(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), stmt, suite.ctx)
+
+				rec := testutil.RecordFromJSON(suite.T(), suite.Quirks.Alloc(), schema, `[{"id": 99}]`)
+				defer rec.Release()
+				suite.Require().NoError(stmt.Bind(suite.ctx, rec))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionBulkIngestMethod, method))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionQueryDefaultProjectID, nonexistentProject))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestTargetTable, seedTable))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestMode, adbc.OptionValueIngestModeReplace))
+
+				_, err = stmt.ExecuteUpdate(suite.ctx)
+				suite.Require().ErrorContains(err, "create table")
+				suite.Equal([]int64{1}, queryIDs(seedTable))
+			})
+
+			suite.Run("explicit target_catalog overrides SetCurrentCatalog", func() {
+				table := "bulk_ingest_catalog_override_" + method
+				cnxn, err := suite.db.Open(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), cnxn, suite.ctx)
+
+				suite.Require().NoError(cnxn.(adbc.GetSetOptionsWithContext).SetOption(suite.ctx, adbc.OptionKeyCurrentCatalog, nonexistentProject))
+
+				stmt, err := cnxn.NewStatement(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), stmt, suite.ctx)
+
+				rec := testutil.RecordFromJSON(suite.T(), suite.Quirks.Alloc(), schema, `[{"id": 10}, {"id": 20}]`)
+				defer rec.Release()
+				suite.Require().NoError(stmt.Bind(suite.ctx, rec))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionBulkIngestMethod, method))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionValueIngestTargetCatalog, suite.Quirks.Catalog()))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionValueIngestTargetDBSchema, suite.Quirks.DBSchema()))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestTargetTable, table))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestMode, adbc.OptionValueIngestModeReplace))
+
+				_, err = stmt.ExecuteUpdate(suite.ctx)
+				suite.Require().NoError(err)
+				suite.Equal([]int64{10, 20}, queryIDs(table))
+			})
+
+			suite.Run("cleared default_project_id falls back to client project", func() {
+				table := "bulk_ingest_catalog_fallback_" + method
+				stmt, err := suite.cnxn.NewStatement(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), stmt, suite.ctx)
+
+				rec := testutil.RecordFromJSON(suite.T(), suite.Quirks.Alloc(), schema, `[{"id": 30}, {"id": 40}]`)
+				defer rec.Release()
+				suite.Require().NoError(stmt.Bind(suite.ctx, rec))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionBulkIngestMethod, method))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionQueryDefaultProjectID, ""))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestTargetTable, table))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestMode, adbc.OptionValueIngestModeReplace))
+
+				_, err = stmt.ExecuteUpdate(suite.ctx)
+				suite.Require().NoError(err)
+				suite.Equal([]int64{30, 40}, queryIDs(table))
+			})
+
+			suite.Run("missing dataset returns invalid state", func() {
+				opts := maps.Clone(suite.Quirks.DatabaseOptions())
+				delete(opts, driver.OptionDatasetID)
+				db, err := suite.driver.NewDatabaseWithContext(suite.ctx, opts)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), db, suite.ctx)
+
+				cnxn, err := db.Open(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), cnxn, suite.ctx)
+
+				stmt, err := cnxn.NewStatement(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), stmt, suite.ctx)
+
+				rec := testutil.RecordFromJSON(suite.T(), suite.Quirks.Alloc(), schema, `[{"id": 1}]`)
+				defer rec.Release()
+				suite.Require().NoError(stmt.Bind(suite.ctx, rec))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionBulkIngestMethod, method))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestTargetTable, "missing_schema_tbl"))
+
+				_, err = stmt.ExecuteUpdate(suite.ctx)
+				var adbcErr adbc.Error
+				suite.Require().ErrorAs(err, &adbcErr)
+				suite.Equal(adbc.StatusInvalidState, adbcErr.Code)
+			})
+		})
+	}
+}
+
 func (suite *BigQueryTests) TestSqlIngestTimestampTypes() {
 	tableName := "bulk_ingest_timestamps"
 	suite.Require().NoError(suite.Quirks.DropTable(suite.cnxn, tableName))
