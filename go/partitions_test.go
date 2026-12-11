@@ -33,7 +33,6 @@ func TestPartitionDescriptorRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, streamName, got)
 
-	// The descriptor carries only the stream name and the version byte.
 	require.Len(t, descriptor, 1+len(streamName))
 }
 
@@ -50,7 +49,6 @@ func TestPartitionDescriptorMalformedRefused(t *testing.T) {
 			require.ErrorAs(t, err, &adbcErr)
 			require.Equal(t, adbc.StatusInvalidArgument, adbcErr.Code, adbcErr.Msg)
 
-			// ReadPartition refuses the same descriptors before it touches the client.
 			_, err = (&connectionImpl{}).ReadPartition(context.Background(), descriptor)
 			require.ErrorAs(t, err, &adbcErr)
 			require.Equal(t, adbc.StatusInvalidArgument, adbcErr.Code, adbcErr.Msg)
@@ -115,7 +113,6 @@ func TestPartitionOptionsRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	st := &statement{}
 
-	// Unset: max streams reads back as its default, rows per stream as zero.
 	got, err := st.GetOptionInt(ctx, OptionQueryPartitionsMaxStreams)
 	require.NoError(t, err)
 	require.EqualValues(t, defaultPartitionMaxStreams, got)
@@ -159,15 +156,12 @@ func TestPartitionOptionsInvalidRefused(t *testing.T) {
 		})
 	}
 
-	// The Storage Read API's MaxStreamCount is an int32: a value one past that range
-	// is refused, not wrapped into a negative stream count.
 	st := &statement{}
 	var adbcErr adbc.Error
 	require.ErrorAs(t, st.SetOptionInt(ctx, OptionQueryPartitionsMaxStreams, pastInt32), &adbcErr)
 	require.Equal(t, adbc.StatusInvalidArgument, adbcErr.Code, adbcErr.Msg)
 	require.Zero(t, st.partitionMaxStreams)
 
-	// Rows per stream is int64-wide and takes it.
 	require.NoError(t, st.SetOptionInt(ctx, OptionQueryPartitionsTargetRowsPerStream, pastInt32))
 	require.EqualValues(t, pastInt32, st.partitionTargetRowsPerStream)
 }

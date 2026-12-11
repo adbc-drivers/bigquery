@@ -71,8 +71,6 @@ type statement struct {
 	// Query and bulk-ingest paths wait for each job before submitting the next.
 	activeJob *jobCancellation
 
-	// ExecutePartitions' stream sizing; zero means unset. See
-	// OptionQueryPartitionsMaxStreams and OptionQueryPartitionsTargetRowsPerStream.
 	partitionMaxStreams          int32
 	partitionTargetRowsPerStream int64
 }
@@ -963,24 +961,6 @@ func (st *statement) GetParameterSchema(ctx context.Context) (*arrow.Schema, err
 // It returns the Schema of the result set, the collection of partition
 // descriptors and the number of rows affected, if known. If unknown,
 // the number of rows affected will be -1.
-//
-// The query runs to completion as it would for ExecuteQuery. Then the
-// destination table's own metadata is read once for its exact row count
-// (not the Storage Read API session's estimate), and a multi-stream Storage
-// Read API session is created against that table, sized by
-// partitionStreamCountFor. One partition descriptor is returned per stream.
-// A descriptor carries only the stream name that the Storage Read API
-// assigned, plus a version byte. It carries no credential or token, so
-// ReadPartition opens it with the credentials of whichever connection calls
-// it, in this process or in another.
-//
-// The returned row count is exact, but the split is not: the Storage Read
-// API session may return fewer streams than requested. The metadata read is
-// one extra round trip beyond what ExecuteQuery needs.
-//
-// A dry run (bigquery.query.dry_run) has no destination table, so it cannot
-// be partitioned; this returns an error. Bound parameters are not
-// supported either.
 func (st *statement) ExecutePartitions(ctx context.Context) (*arrow.Schema, adbc.Partitions, int64, error) {
 	ctx, execution := st.beginExecution(ctx)
 	defer st.endExecution(execution)
@@ -1042,8 +1022,6 @@ func (st *statement) ExecutePartitions(ctx context.Context) (*arrow.Schema, adbc
 		}
 	}
 
-	// The exact row count comes from the destination table's own metadata, not from
-	// the read session's estimate.
 	meta, err := queryCfg.Dst.Metadata(ctx)
 	if err != nil {
 		return nil, adbc.Partitions{}, -1, errToAdbcErr(adbc.StatusInternal, err, "read destination table metadata")
@@ -1059,7 +1037,6 @@ func (st *statement) ExecutePartitions(ctx context.Context) (*arrow.Schema, adbc
 		return nil, adbc.Partitions{}, -1, err
 	}
 
-	// Empty session streams end without a schema; there is nothing to read.
 	if meta.NumRows == 0 {
 		return schema, adbc.Partitions{}, rowsAffected, nil
 	}
@@ -1134,11 +1111,8 @@ func (st *statement) executeIngest(ctx context.Context) (int64, error) {
 
 var _ adbc.GetSetOptionsWithContext = (*statement)(nil)
 
-// defaultPartitionMaxStreams is how many Storage Read API streams ExecutePartitions
-// requests when OptionQueryPartitionsMaxStreams is unset.
 const defaultPartitionMaxStreams = 4
 
-// maxPartitionStreams is OptionQueryPartitionsMaxStreams, or its default when unset.
 func (st *statement) maxPartitionStreams() int32 {
 	if st.partitionMaxStreams == 0 {
 		return defaultPartitionMaxStreams
@@ -1146,9 +1120,6 @@ func (st *statement) maxPartitionStreams() int32 {
 	return st.partitionMaxStreams
 }
 
-// setPartitionOption stores one of the two partition sizing options. Both must be
-// positive. OptionQueryPartitionsMaxStreams must also fit the int32 that the Storage
-// Read API's MaxStreamCount field has, so a larger value is refused instead of wrapping.
 func (st *statement) setPartitionOption(key string, n int64) error {
 	limit := int64(math.MaxInt64)
 	if key == OptionQueryPartitionsMaxStreams {

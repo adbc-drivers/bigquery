@@ -24,19 +24,10 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/flight"
 	"github.com/apache/arrow-go/v18/arrow/memory"
-	"github.com/googleapis/gax-go/v2"
-	"google.golang.org/grpc"
 )
 
-// partitionDescriptorV1 tags a partition descriptor whose remaining bytes are
-// a Storage Read API stream name. It is the only descriptor shape
-// ExecutePartitions produces today; the version byte lets a future shape be
-// introduced without breaking a descriptor already handed to a caller.
 const partitionDescriptorV1 byte = 1
 
-// encodePartitionDescriptor builds the opaque descriptor ExecutePartitions
-// returns per partition. It carries only what ReadPartition needs to reopen
-// the stream -- the stream name -- never a credential or token.
 func encodePartitionDescriptor(streamName string) []byte {
 	descriptor := make([]byte, 0, 1+len(streamName))
 	descriptor = append(descriptor, partitionDescriptorV1)
@@ -44,9 +35,6 @@ func encodePartitionDescriptor(streamName string) []byte {
 	return descriptor
 }
 
-// decodePartitionDescriptor recovers the stream name from a descriptor
-// produced by encodePartitionDescriptor. A malformed or unrecognized
-// descriptor is reported as adbc.StatusInvalidArgument, never a panic.
 func decodePartitionDescriptor(descriptor []byte) (string, error) {
 	if len(descriptor) < 1 {
 		return "", adbc.Error{
@@ -70,16 +58,6 @@ func decodePartitionDescriptor(descriptor []byte) (string, error) {
 	return streamName, nil
 }
 
-// partitionStreamCountFor decides how many streams ExecutePartitions asks for, from
-// the two statement options (maxStreams and targetRowsPerStream) and the result's
-// exact row count.
-//
-// targetRowsPerStream <= 0 means unset, and the answer is always maxStreams. Set, the
-// row count is divided into chunks of that size, rounding up and asking for at least
-// one stream, and the answer is capped at maxStreams.
-//
-// This is what is asked for, not what is returned: the Storage Read API may return
-// fewer streams than requested, never more.
 func partitionStreamCountFor(rows uint64, maxStreams int32, targetRowsPerStream int64) int32 {
 	if maxStreams < 1 {
 		maxStreams = 1
@@ -97,11 +75,7 @@ func partitionStreamCountFor(rows uint64, maxStreams int32, targetRowsPerStream 
 
 // createPartitionReadSession opens a multi-stream Storage Read API session
 // against a query's destination table and returns the Arrow schema and the
-// resulting streams' resource names, one per partition. It asks for exactly
-// maxStreamCount streams, as both bounds; BigQuery's preferred minimum is best
-// effort, so the session may still hold fewer. The session, not the read, carries the
-// Arrow buffer compression: BigQuery refuses per-request serialization options on a
-// session stream.
+// resulting streams' resource names, one per partition.
 func createPartitionReadSession(ctx context.Context, client *bigquery.Client, dst *bigquery.Table, maxStreamCount int32) (*arrow.Schema, []string, error) {
 	rc := client.StorageReadClient()
 	if rc == nil {
@@ -112,8 +86,6 @@ func createPartitionReadSession(ctx context.Context, client *bigquery.Client, ds
 	}
 
 	tablePath := fmt.Sprintf("projects/%s/datasets/%s/tables/%s", dst.ProjectID, dst.DatasetID, dst.TableID)
-	msgSizeOpt := gax.WithGRPCOptions(grpc.MaxCallRecvMsgSize(1024 * 1024 * 129))
-
 	readSession, err := rc.CreateReadSession(ctx, &storagepb.CreateReadSessionRequest{
 		Parent: fmt.Sprintf("projects/%s", dst.ProjectID),
 		ReadSession: &storagepb.ReadSession{
@@ -121,17 +93,13 @@ func createPartitionReadSession(ctx context.Context, client *bigquery.Client, ds
 			DataFormat: storagepb.DataFormat_ARROW,
 			ReadOptions: &storagepb.ReadSession_TableReadOptions{
 				OutputFormatSerializationOptions: &storagepb.ReadSession_TableReadOptions_ArrowSerializationOptions{
-					ArrowSerializationOptions: &storagepb.ArrowSerializationOptions{
-						BufferCompression: storagepb.ArrowSerializationOptions_ZSTD,
-					},
+					ArrowSerializationOptions: arrowZSTD,
 				},
 			},
 		},
-		// MaxStreamCount alone is a ceiling the server may answer with one stream;
-		// the preferred minimum asks it to split the table at least this far.
 		MaxStreamCount:          maxStreamCount,
 		PreferredMinStreamCount: maxStreamCount,
-	}, msgSizeOpt)
+	}, readMsgSizeOpt)
 	if err != nil {
 		return nil, nil, errToAdbcErr(adbc.StatusIO, err, "create read session")
 	}
@@ -148,7 +116,6 @@ func createPartitionReadSession(ctx context.Context, client *bigquery.Client, ds
 	return schema, streamNames, nil
 }
 
-// unmangleBigQueryArrowSchema normalizes the session and partition IPC schemas.
 func unmangleBigQueryArrowSchema(serialized []byte) (*arrow.Schema, error) {
 	schema, err := flight.DeserializeSchema(serialized, memory.DefaultAllocator)
 	if err != nil {
@@ -158,7 +125,5 @@ func unmangleBigQueryArrowSchema(serialized []byte) (*arrow.Schema, error) {
 	for i := range fields {
 		unmangleBigQueryArrowType(&fields[i])
 	}
-	// Decode the normalized schema so registered extensions have the same types
-	// that the partition IPC reader constructs.
 	return flight.DeserializeSchema(flight.SerializeSchema(arrow.NewSchema(fields, nil), memory.DefaultAllocator), memory.DefaultAllocator)
 }

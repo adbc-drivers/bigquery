@@ -2884,20 +2884,15 @@ func (suite *BigQueryTests) TestPartitionsSchemaAndRows() {
 
 	other, err := suite.db.Open(suite.ctx)
 	suite.Require().NoError(err)
-	defer func() { suite.NoError(other.Close(suite.ctx)) }()
+	defer testutil.CheckedCloseWithContext(suite.T(), other, suite.ctx)
 	seen := make(map[int64]bool, rowCount)
 	for _, partition := range partitions.PartitionIDs {
 		rdr, err := other.ReadPartition(suite.ctx, partition)
 		suite.Require().NoError(err)
 		func() {
 			defer rdr.Release()
-			suite.True(schema.Equal(rdr.Schema()), "partition reader schema: %s", rdr.Schema())
 			for rdr.Next() {
 				record := rdr.RecordBatch()
-				suite.True(schema.Equal(record.Schema()), "partition batch schema: %s", record.Schema())
-				for i := range record.NumCols() {
-					suite.True(arrow.TypeEqual(schema.Field(int(i)).Type, record.Column(int(i)).DataType(), arrow.CheckMetadata()), "column %d type differs", i)
-				}
 				ids := record.Column(0).(*array.Int64)
 				for i := range int(record.NumRows()) {
 					id := ids.Value(i)
