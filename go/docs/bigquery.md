@@ -159,7 +159,7 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 `bigquery.auth.credentials`
 : **Type:** string. **Default:** (empty) **URI Parameter:** `AuthCredentials`
 
-  If using `json_credential_string` authentication, then this is the JSON blob containing the credentials. If using `json_credential_file`, then it is the path to the credentials file.
+  If using `json_credential_string` authentication, then this is the JSON blob containing the credentials. If using `json_credential_file`, then it is the path to the credentials file. This option is write-only and cannot be read back via `GetOption`.
 
 `bigquery.auth.credentials_type`
 : **Values:** `service_account`, `authorized_user`, `impersonated_service_account`, `external_account`. **Default:** (empty)
@@ -174,7 +174,7 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 `bigquery.auth.client_secret`
 : **Type:** string. **Default:** (empty) **URI Parameter:** `AuthClientSecret`
 
-  If using OAuth user authentication, this is the OAuth client secret.
+  If using OAuth user authentication, this is the OAuth client secret. This option is write-only and cannot be read back via `GetOption`.
 
 `bigquery.auth.quota_project`
 : **Type:** string. **Default:** (empty) **URI Parameter:** `QuotaProject`
@@ -184,7 +184,7 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 `bigquery.auth.refresh_token`
 : **Type:** string. **Default:** (empty) **URI Parameter:** `AuthRefreshToken`
 
-  If using OAuth user authentication, this is the OAuth refresh token.
+  If using OAuth user authentication, this is the OAuth refresh token. This option is write-only and cannot be read back via `GetOption`.
 
 `bigquery.dataset_id`
 : **Type:** string. **Default:** (empty) **URI Parameter:** `DatasetId`

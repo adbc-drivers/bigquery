@@ -405,3 +405,117 @@ func TestResolveIngestTable(t *testing.T) {
 		})
 	}
 }
+
+func TestGetOptionWriteOnlyAuthOptions(t *testing.T) {
+	ctx := context.Background()
+
+	writeOnlyOpts := []struct {
+		canonical string
+		legacy    string
+		value     string
+	}{
+		{
+			canonical: OptionAuthCredentials,
+			legacy:    "adbc.bigquery.sql.auth_credentials",
+			value:     `{"type":"service_account","private_key":"test-cred-material-1"}`,
+		},
+		{
+			canonical: OptionAuthClientSecret,
+			legacy:    "adbc.bigquery.sql.auth.client_secret",
+			value:     "test-client-secret-value",
+		},
+		{
+			canonical: OptionAuthRefreshToken,
+			legacy:    "adbc.bigquery.sql.auth.refresh_token",
+			value:     "test-refresh-token-value",
+		},
+	}
+
+	for _, target := range []struct {
+		name string
+		opts interface {
+			SetOption(context.Context, string, string) error
+			GetOption(context.Context, string) (string, error)
+		}
+	}{
+		{"database", &databaseImpl{}},
+		{"connection", &connectionImpl{}},
+	} {
+		t.Run(target.name, func(t *testing.T) {
+			// Also verify json_credential_file mode keeps credentials write-only.
+			require.NoError(t, target.opts.SetOption(ctx, OptionAuthType, OptionValueAuthTypeJSONCredentialFile))
+
+			for _, tc := range writeOnlyOpts {
+				// Unset write-only options return StatusNotFound.
+				_, err := target.opts.GetOption(ctx, tc.canonical)
+				requireStatus(t, err, adbc.StatusNotFound)
+
+				// Setting via canonical or legacy key still returns StatusNotFound on read.
+				for _, setKey := range []string{tc.canonical, tc.legacy} {
+					require.NoError(t, target.opts.SetOption(ctx, setKey, tc.value))
+					for _, getKey := range []string{tc.canonical, tc.legacy} {
+						_, err := target.opts.GetOption(ctx, getKey)
+						requireStatus(t, err, adbc.StatusNotFound)
+						require.Contains(t, err.Error(), "write-only")
+					}
+				}
+			}
+
+			// Non-sensitive options remain readable.
+			require.NoError(t, target.opts.SetOption(ctx, OptionAuthClientID, "public-client-id"))
+			gotClientID, err := target.opts.GetOption(ctx, OptionAuthClientID)
+			require.NoError(t, err)
+			require.Equal(t, "public-client-id", gotClientID)
+		})
+	}
+}
+
+func TestStatementGetOptionDelegatesWriteOnlyAuthOptions(t *testing.T) {
+	ctx := context.Background()
+	connImpl := &connectionImpl{
+		authType:              OptionValueAuthTypeUserAuthentication,
+		credentialsType:       "service_account",
+		credentials:           `{"type":"service_account","private_key":"test-cred-material-2"}`,
+		clientID:              "test-client-id",
+		clientSecret:          "test-client-secret",
+		refreshToken:          "test-refresh-token",
+		catalog:               "test-project",
+		dbSchema:              "test-dataset",
+		bulkIngestMethod:      OptionValueBulkIngestMethodStorageWrite,
+		bulkIngestCompression: OptionValueCompressionZSTD,
+	}
+	connImpl.SetTraceParent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	st := &statement{
+		cnxn:          connImpl,
+		parameterMode: OptionValueQueryParameterModePositional,
+	}
+
+	// Write-only auth options remain unreadable through statement delegation.
+	for _, key := range []string{
+		OptionAuthCredentials,
+		OptionAuthClientSecret,
+		OptionAuthRefreshToken,
+		"adbc.bigquery.sql.auth_credentials",
+		"adbc.bigquery.sql.auth.client_secret",
+		"adbc.bigquery.sql.auth.refresh_token",
+	} {
+		_, err := st.GetOption(ctx, key)
+		requireStatus(t, err, adbc.StatusNotFound)
+		require.Contains(t, err.Error(), "write-only")
+	}
+
+	// Non-sensitive connection and statement options continue to resolve.
+	for key, want := range map[string]string{
+		OptionProjectID:                    "test-project",
+		OptionDatasetID:                    "test-dataset",
+		OptionAuthClientID:                 "test-client-id",
+		OptionBulkIngestMethod:             OptionValueBulkIngestMethodStorageWrite,
+		OptionBulkIngestCompression:        OptionValueCompressionZSTD,
+		OptionQueryParameterMode:           OptionValueQueryParameterModePositional,
+		adbc.OptionKeyTelemetryTraceParent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+	} {
+		got, err := st.GetOption(ctx, key)
+		require.NoError(t, err, "key=%s", key)
+		require.Equal(t, want, got, "key=%s", key)
+	}
+}
