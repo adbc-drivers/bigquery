@@ -197,7 +197,7 @@ func (st *statement) finishJob(ctx context.Context, logger *slog.Logger, job *jo
 		cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), jobCancelTimeout)
 		defer cancel()
 		if err := job.cancel(cancelCtx); err != nil {
-			logger.WarnContext(cancelCtx, "failed to cancel job, so it may keep running and billing until it finishes", "id", job.id, "error", err)
+			logger.WarnContext(cancelCtx, "failed to cancel job, so it may keep running and billing until it finishes", "id", job.id, "error", redactURLs(err))
 			return
 		}
 		logger.DebugContext(cancelCtx, "cancelled job", "id", job.id)
@@ -227,7 +227,7 @@ func (st *statement) Cancel(ctx context.Context) error {
 	if err := job.cancel(cancelCtx); err != nil {
 		return adbc.Error{
 			Code: adbc.StatusUnknown,
-			Msg:  fmt.Sprintf("[bq] failed to cancel BigQuery job %s: %s", job.id, err),
+			Msg:  fmt.Sprintf("[bq] failed to cancel BigQuery job %s: %s", job.id, redactURLs(err)),
 		}
 	}
 	return nil

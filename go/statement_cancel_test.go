@@ -15,6 +15,7 @@
 package bigquery
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -154,6 +156,81 @@ func TestStatementCancelReturnsUnknownWhenJobCancelFails(t *testing.T) {
 	require.ErrorIs(t, ctx.Err(), context.Canceled)
 
 	st.endExecution(execution)
+}
+
+type syncLogBuffer struct {
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	logged chan struct{}
+	once   sync.Once
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	n, err := b.buf.Write(p)
+	b.mu.Unlock()
+	b.once.Do(func() { close(b.logged) })
+	return n, err
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestStatementCancelAndFinishJobSanitizeURLErrors(t *testing.T) {
+	const (
+		userVal  = "cancel-user-sentinel"
+		passVal  = "cancel-pass-sentinel"
+		queryVal = "cancel-query-sentinel"
+		fragVal  = "cancel-frag-sentinel"
+		cleanURL = "https://bigquery.googleapis.com/bigquery/v2/projects/p/jobs/test-job/cancel"
+		rawURL   = "https://" + userVal + ":" + passVal + "@bigquery.googleapis.com/bigquery/v2/projects/p/jobs/test-job/cancel?key=" + queryVal + "#" + fragVal
+	)
+	forbidden := []string{userVal, passVal, queryVal, fragVal}
+
+	t.Run("Cancel", func(t *testing.T) {
+		origErr := &url.Error{Op: "Post", URL: rawURL, Err: errors.New("connection refused")}
+		canceler := newRecordingJobCanceler(origErr)
+		st := &statement{}
+		_, execution := st.beginExecution(context.Background())
+		defer st.endExecution(execution)
+		st.activeJob = testJobCancellation(canceler)
+
+		err := st.Cancel(context.Background())
+		requireStatus(t, err, adbc.StatusUnknown)
+		require.Contains(t, err.Error(), cleanURL)
+		for _, s := range forbidden {
+			require.NotContains(t, err.Error(), s)
+		}
+		require.Equal(t, rawURL, origErr.URL)
+	})
+
+	t.Run("finishJob", func(t *testing.T) {
+		origErr := &url.Error{Op: "Post", URL: rawURL, Err: errors.New("connection refused")}
+		canceler := newRecordingJobCanceler(origErr)
+		job := testJobCancellation(canceler)
+		logBuf := &syncLogBuffer{logged: make(chan struct{})}
+		logger := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{
+			Level: slog.LevelWarn,
+		}))
+
+		(&statement{activeJob: job}).finishJob(context.Background(), logger, job)
+		select {
+		case <-logBuf.logged:
+		case <-time.After(5 * time.Second):
+			t.Fatal("finishJob did not log cancellation warning")
+		}
+
+		logs := logBuf.String()
+		require.Contains(t, logs, "failed to cancel job")
+		require.Contains(t, logs, cleanURL)
+		for _, s := range forbidden {
+			require.NotContains(t, logs, s)
+		}
+		require.Equal(t, rawURL, origErr.URL)
+	})
 }
 
 func TestStatementCancelDoesNotCancelTerminalJob(t *testing.T) {
