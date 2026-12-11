@@ -831,6 +831,15 @@ func (c *connectionImpl) SetOption(ctx context.Context, key string, value string
 		return parseBoolOption(key, value, &c.skipHiddenDatasets)
 	case OptionSkipQueryResultTables:
 		return parseBoolOption(key, value, &c.skipQueryResultTables)
+	case OptionQueryResultBufferSize, OptionQueryPrefetchConcurrency:
+		n, err := strconv.ParseInt(value, 10, 64)
+		if err != nil {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] could not parse '%s' as int for option '%s'", value, key),
+			}
+		}
+		return c.SetOptionInt(ctx, key, n)
 	default:
 		return c.ConnectionImplBase.SetOption(ctx, key, value)
 	}
