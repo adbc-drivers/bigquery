@@ -877,7 +877,14 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty for %s", OptionAuthCredentials, c.authType),
 			}
 		}
-		detected, err := detectCredentialTypeFromFile(c.credentials)
+		credBytes, err := os.ReadFile(c.credentials)
+		if err != nil {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] failed to read credential file %q: %s", c.credentials, err.Error()),
+			}
+		}
+		detected, err := detectCredentialTypeFromJSON(credBytes)
 		if err != nil {
 			return adbc.Error{
 				Code: adbc.StatusInvalidArgument,
@@ -896,7 +903,7 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		}
 		c.credentialsType = credType
 		c.Logger.Debug("Using JSON credential file", "file", c.credentials, "credentialType", string(credType))
-		authOptions = append(authOptions, option.WithAuthCredentialsFile(credType, c.credentials))
+		authOptions = append(authOptions, option.WithAuthCredentialsJSON(credType, credBytes))
 	case OptionValueAuthTypeJSONCredentialString:
 		if strings.TrimSpace(c.credentials) == "" {
 			return adbc.Error{
@@ -986,7 +993,8 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 			Scopes:          c.impersonateScopes,
 			Lifetime:        lifetime,
 		}
-		tokenSource, err := impersonate.CredentialsTokenSource(ctx, impCfg, authOptions...)
+		impOpts := c.impersonationAuthOptions(authOptions)
+		tokenSource, err := impersonate.CredentialsTokenSource(ctx, impCfg, impOpts...)
 		if err != nil {
 			return adbc.Error{
 				Code: adbc.StatusInvalidArgument,
@@ -1041,6 +1049,14 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 
 func (c *connectionImpl) getStorageAuthOptions() []option.ClientOption {
 	return slices.Clone(c.storageAuthOptions)
+}
+
+func (c *connectionImpl) impersonationAuthOptions(baseOpts []option.ClientOption) []option.ClientOption {
+	impOpts := slices.Clone(baseOpts)
+	if c.quotaProject != "" {
+		impOpts = append(impOpts, option.WithQuotaProject(c.quotaProject))
+	}
+	return impOpts
 }
 
 func (c *connectionImpl) hasImpersonationOptions() bool {
@@ -1494,14 +1510,6 @@ func (c *connectionImpl) getAccessToken() (*bigQueryTokenResponse, error) {
 	}
 
 	return &tokenResponse, nil
-}
-
-func detectCredentialTypeFromFile(filename string) (option.CredentialsType, error) {
-	data, err := os.ReadFile(filename)
-	if err != nil {
-		return "", fmt.Errorf("read credential file: %w", err)
-	}
-	return detectCredentialTypeFromJSON(data)
 }
 
 func detectCredentialTypeFromJSON(data []byte) (option.CredentialsType, error) {

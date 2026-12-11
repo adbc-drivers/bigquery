@@ -36,13 +36,16 @@ import (
 
 	"cloud.google.com/go/bigquery"
 	"github.com/adbc-drivers/driverbase-go/driverbase"
+	"github.com/adbc-drivers/driverbase-go/testutil"
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
+	htransport "google.golang.org/api/transport/http"
 )
 
 // fakeTableGetter stands in for tables.get: each call takes a second (of
@@ -427,7 +430,7 @@ func TestNewClientImpersonationForwardsBaseCredentials(t *testing.T) {
 		c.impersonateScopes = []string{"https://www.googleapis.com/auth/cloud-platform"}
 
 		require.NoError(t, c.newClient(context.Background()))
-		defer func() { require.NoError(t, c.Close(context.Background())) }()
+		defer testutil.CheckedCloseWithContext(t, c, context.Background())
 
 		require.NotNil(t, c.client)
 		// TokenSource + QuotaProject + UserAgent = 3 storage options
@@ -507,7 +510,7 @@ func TestStorageWriteBulkIngestPropagatesAuthOptions(t *testing.T) {
 				c := newTestConnection("")
 				tc.setupConn(c)
 				require.NoError(t, c.newClient(context.Background()))
-				defer func() { require.NoError(t, c.Close(context.Background())) }()
+				defer testutil.CheckedCloseWithContext(t, c, context.Background())
 
 				opts := c.getStorageAuthOptions()
 				require.Len(t, opts, tc.expectedLen)
@@ -524,9 +527,84 @@ func TestStorageWriteBulkIngestPropagatesAuthOptions(t *testing.T) {
 					storageAuthOptions: opts,
 				}
 				require.NoError(t, impl.Init(context.Background()))
+				defer func() {
+					if err := impl.Finalize(context.Background(), false); err != nil {
+						t.Errorf("failed to finalize storage write ingest: %v", err)
+					}
+				}()
 				require.NotNil(t, impl.writeClient)
-				require.NoError(t, impl.Finalize(context.Background(), false))
 			})
 		}
 	})
+}
+
+func TestStorageWriteUsesValidatedFileSnapshot(t *testing.T) {
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "does-not-exist.json"))
+
+	credFile := filepath.Join(t.TempDir(), "sa.json")
+	require.NoError(t, os.WriteFile(credFile, []byte(makeTestServiceAccountJSON(t)), 0o600))
+
+	c := newTestConnection(OptionValueAuthTypeJSONCredentialFile)
+	c.credentialsType = option.ServiceAccount
+	c.credentials = credFile
+	require.NoError(t, c.newClient(context.Background()))
+	defer testutil.CheckedCloseWithContext(t, c, context.Background())
+
+	// Mutate the file on disk after Open; Storage Write must reuse the validated bytes
+	// captured at Open rather than re-reading the path without type validation.
+	require.NoError(t, os.WriteFile(credFile, []byte(`{"type":"external_account"}`), 0o600))
+
+	schema := arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int64}}, nil)
+	impl := &storageWriteBulkIngestImpl{
+		schema: schema,
+		logger: c.Logger,
+		options: driverbase.BulkIngestOptions{
+			CatalogName: "test-project",
+			SchemaName:  "test-dataset",
+			TableName:   "test-table",
+		},
+		client:             c.client,
+		storageAuthOptions: c.getStorageAuthOptions(),
+	}
+	require.NoError(t, impl.Init(context.Background()))
+	defer func() {
+		if err := impl.Finalize(context.Background(), false); err != nil {
+			t.Errorf("failed to finalize storage write ingest: %v", err)
+		}
+	}()
+	require.NotNil(t, impl.writeClient)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestImpersonationAuthOptionsIncludeQuotaProject(t *testing.T) {
+	c := newTestConnection(OptionValueAuthTypeUserAuthentication)
+	c.quotaProject = "billing-project"
+
+	baseOpts := []option.ClientOption{
+		option.WithTokenSource(oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "base-token"})),
+	}
+	impOpts := c.impersonationAuthOptions(baseOpts)
+
+	var gotQuotaProject string
+	rt, err := htransport.NewTransport(context.Background(), roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		gotQuotaProject = req.Header.Get("X-goog-user-project")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{}`)),
+			Header:     make(http.Header),
+		}, nil
+	}), impOpts...)
+	require.NoError(t, err)
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://iamcredentials.googleapis.com/v1/test", nil)
+	require.NoError(t, err)
+	resp, err := rt.RoundTrip(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, "billing-project", gotQuotaProject)
 }
