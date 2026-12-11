@@ -29,6 +29,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -271,6 +272,50 @@ func TestSkipOptionsRoundTripAndValidate(t *testing.T) {
 			require.Equal(t, adbc.StatusInvalidArgument, adbcErr.Code)
 			require.Equal(t, fmt.Sprintf(`[bq] invalid value for %s: "yes" (expected true or false)`, key), adbcErr.Msg)
 		}
+	}
+}
+
+func TestIntOptionsAcceptStringValues(t *testing.T) {
+	ctx := context.Background()
+
+	// large exceeds int32 to confirm the 64-bit parse width; result_buffer_size
+	// has an upper bound, so it gets an in-range value instead.
+	const large = int64(5_000_000_000)
+	const bufferSize = int64(500_000)
+	for _, tc := range []struct {
+		name string
+		opts interface {
+			SetOption(context.Context, string, string) error
+			GetOptionInt(context.Context, string) (int64, error)
+		}
+		want map[string]int64
+	}{
+		{"statement", &statement{}, map[string]int64{
+			OptionQueryMaxBillingTier:      large,
+			OptionQueryMaxBytesBilled:      large,
+			OptionQueryJobTimeout:          large,
+			OptionQueryResultBufferSize:    bufferSize,
+			OptionQueryPrefetchConcurrency: large,
+		}},
+		{"connection", &connectionImpl{}, map[string]int64{
+			OptionQueryResultBufferSize:    bufferSize,
+			OptionQueryPrefetchConcurrency: large,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for key, want := range tc.want {
+				require.NoError(t, tc.opts.SetOption(ctx, key, strconv.FormatInt(want, 10)))
+				got, err := tc.opts.GetOptionInt(ctx, key)
+				require.NoError(t, err)
+				require.Equal(t, want, got)
+
+				err = tc.opts.SetOption(ctx, key, "not-a-number")
+				var adbcErr adbc.Error
+				require.ErrorAs(t, err, &adbcErr)
+				require.Equal(t, adbc.StatusInvalidArgument, adbcErr.Code)
+				require.Equal(t, fmt.Sprintf("[bq] could not parse 'not-a-number' as int for option '%s'", key), adbcErr.Msg)
+			}
+		})
 	}
 }
 

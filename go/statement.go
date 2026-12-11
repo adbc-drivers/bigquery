@@ -363,6 +363,16 @@ func (st *statement) SetOption(ctx context.Context, key string, v string) error 
 			}
 		}
 		return st.setPartitionOption(key, n)
+	case OptionQueryMaxBillingTier, OptionQueryMaxBytesBilled, OptionQueryJobTimeout,
+		OptionQueryResultBufferSize, OptionQueryPrefetchConcurrency:
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] could not parse '%s' as int for option '%s'", v, key),
+			}
+		}
+		return st.SetOptionInt(ctx, key, n)
 	case OptionQueryJobCreationMode, OptionQueryResultsFormat, OptionQueryArrowSerializationOptionsBufferCompression:
 		return setQueryOption(&st.queryConfig, key, v)
 
