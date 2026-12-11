@@ -677,6 +677,14 @@ func (c *connectionImpl) GetTableSchema(ctx context.Context, catalog *string, db
 	return c.getTableSchemaWithFilter(ctx, catalog, dbSchema, tableName, nil)
 }
 
+func (c *connectionImpl) ReadPartition(ctx context.Context, descriptor []byte) (array.RecordReader, error) {
+	streamName, err := decodePartitionDescriptor(descriptor)
+	if err != nil {
+		return nil, err
+	}
+	return readPartitionRecordReader(ctx, c.client, streamName, c.Alloc, c.resultRecordBufferSize)
+}
+
 // NewStatement initializes a new statement object tied to this connection
 func (c *connectionImpl) NewStatement(ctx context.Context) (adbc.StatementWithContext, error) {
 	return &statement{
