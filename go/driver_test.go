@@ -822,6 +822,157 @@ func (suite *BigQueryTests) TestBulkInsertWrite() {
 	suite.Equal([]string{"one", "two", "three", "four", "five", "six"}, results)
 }
 
+func (suite *BigQueryTests) TestBulkIngestTargetCatalog() {
+	schema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+	}, nil)
+
+	queryIDs := func(table string) []int64 {
+		suite.T().Helper()
+		suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, fmt.Sprintf("SELECT id FROM `%s.%s` ORDER BY id ASC", suite.Quirks.schemaName, table)))
+		rdr, _, err := suite.stmt.ExecuteQuery(suite.ctx)
+		suite.Require().NoError(err)
+		defer rdr.Release()
+
+		var ids []int64
+		for rdr.Next() {
+			batch := rdr.RecordBatch()
+			col := batch.Column(0).(*array.Int64)
+			for i := range int(batch.NumRows()) {
+				ids = append(ids, col.Value(i))
+			}
+		}
+		suite.Require().NoError(rdr.Err())
+		return ids
+	}
+
+	nonexistentProject := fmt.Sprintf("adbc-nonexistent-%s", uuid.New().String()[:8])
+
+	for _, method := range []string{driver.OptionValueBulkIngestMethodLoad, driver.OptionValueBulkIngestMethodStorageWrite} {
+		suite.Run(method, func() {
+			// Seed a table in the initial project so replace-mode attempts against
+			// another catalog prove the initial project's table is not dropped or overwritten.
+			seedTable := "bulk_ingest_catalog_seed_" + method
+			seedRec := testutil.RecordFromJSON(suite.T(), suite.Quirks.Alloc(), schema, `[{"id": 1}]`)
+			defer seedRec.Release()
+			suite.Require().NoError(suite.Quirks.CreateSampleTable(seedTable, seedRec))
+
+			suite.Run("SetCurrentCatalog targets switched project", func() {
+				cnxn, err := suite.db.Open(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), cnxn, suite.ctx)
+
+				suite.Require().NoError(cnxn.(adbc.GetSetOptionsWithContext).SetOption(suite.ctx, adbc.OptionKeyCurrentCatalog, nonexistentProject))
+
+				stmt, err := cnxn.NewStatement(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), stmt, suite.ctx)
+
+				rec := testutil.RecordFromJSON(suite.T(), suite.Quirks.Alloc(), schema, `[{"id": 99}]`)
+				defer rec.Release()
+				suite.Require().NoError(stmt.Bind(suite.ctx, rec))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionBulkIngestMethod, method))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestTargetTable, seedTable))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestMode, adbc.OptionValueIngestModeReplace))
+
+				_, err = stmt.ExecuteUpdate(suite.ctx)
+				suite.Require().ErrorContains(err, "create table")
+				suite.Equal([]int64{1}, queryIDs(seedTable))
+			})
+
+			suite.Run("statement default_project_id targets overridden project", func() {
+				stmt, err := suite.cnxn.NewStatement(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), stmt, suite.ctx)
+
+				rec := testutil.RecordFromJSON(suite.T(), suite.Quirks.Alloc(), schema, `[{"id": 99}]`)
+				defer rec.Release()
+				suite.Require().NoError(stmt.Bind(suite.ctx, rec))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionBulkIngestMethod, method))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionQueryDefaultProjectID, nonexistentProject))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestTargetTable, seedTable))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestMode, adbc.OptionValueIngestModeReplace))
+
+				_, err = stmt.ExecuteUpdate(suite.ctx)
+				suite.Require().ErrorContains(err, "create table")
+				suite.Equal([]int64{1}, queryIDs(seedTable))
+			})
+
+			suite.Run("explicit target_catalog overrides SetCurrentCatalog", func() {
+				table := "bulk_ingest_catalog_override_" + method
+				cnxn, err := suite.db.Open(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), cnxn, suite.ctx)
+
+				suite.Require().NoError(cnxn.(adbc.GetSetOptionsWithContext).SetOption(suite.ctx, adbc.OptionKeyCurrentCatalog, nonexistentProject))
+
+				stmt, err := cnxn.NewStatement(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), stmt, suite.ctx)
+
+				rec := testutil.RecordFromJSON(suite.T(), suite.Quirks.Alloc(), schema, `[{"id": 10}, {"id": 20}]`)
+				defer rec.Release()
+				suite.Require().NoError(stmt.Bind(suite.ctx, rec))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionBulkIngestMethod, method))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionValueIngestTargetCatalog, suite.Quirks.Catalog()))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionValueIngestTargetDBSchema, suite.Quirks.DBSchema()))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestTargetTable, table))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestMode, adbc.OptionValueIngestModeReplace))
+
+				_, err = stmt.ExecuteUpdate(suite.ctx)
+				suite.Require().NoError(err)
+				suite.Equal([]int64{10, 20}, queryIDs(table))
+			})
+
+			suite.Run("cleared default_project_id falls back to client project", func() {
+				table := "bulk_ingest_catalog_fallback_" + method
+				stmt, err := suite.cnxn.NewStatement(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), stmt, suite.ctx)
+
+				rec := testutil.RecordFromJSON(suite.T(), suite.Quirks.Alloc(), schema, `[{"id": 30}, {"id": 40}]`)
+				defer rec.Release()
+				suite.Require().NoError(stmt.Bind(suite.ctx, rec))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionBulkIngestMethod, method))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionQueryDefaultProjectID, ""))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestTargetTable, table))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestMode, adbc.OptionValueIngestModeReplace))
+
+				_, err = stmt.ExecuteUpdate(suite.ctx)
+				suite.Require().NoError(err)
+				suite.Equal([]int64{30, 40}, queryIDs(table))
+			})
+
+			suite.Run("missing dataset returns invalid state", func() {
+				opts := maps.Clone(suite.Quirks.DatabaseOptions())
+				delete(opts, driver.OptionDatasetID)
+				db, err := suite.driver.NewDatabaseWithContext(suite.ctx, opts)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), db, suite.ctx)
+
+				cnxn, err := db.Open(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), cnxn, suite.ctx)
+
+				stmt, err := cnxn.NewStatement(suite.ctx)
+				suite.Require().NoError(err)
+				defer testutil.CheckedCloseWithContext(suite.T(), stmt, suite.ctx)
+
+				rec := testutil.RecordFromJSON(suite.T(), suite.Quirks.Alloc(), schema, `[{"id": 1}]`)
+				defer rec.Release()
+				suite.Require().NoError(stmt.Bind(suite.ctx, rec))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, driver.OptionBulkIngestMethod, method))
+				suite.Require().NoError(stmt.SetOption(suite.ctx, adbc.OptionKeyIngestTargetTable, "missing_schema_tbl"))
+
+				_, err = stmt.ExecuteUpdate(suite.ctx)
+				var adbcErr adbc.Error
+				suite.Require().ErrorAs(err, &adbcErr)
+				suite.Equal(adbc.StatusInvalidState, adbcErr.Code)
+			})
+		})
+	}
+}
+
 func (suite *BigQueryTests) TestSqlIngestTimestampTypes() {
 	tableName := "bulk_ingest_timestamps"
 	suite.Require().NoError(suite.Quirks.DropTable(suite.cnxn, tableName))
@@ -2010,10 +2161,13 @@ func TestInvalidURIDoesNotExposeSecrets(t *testing.T) {
 	const token = "private-token-sentinel"
 	for _, tc := range []struct {
 		name, uri, diagnostic string
+		forbidden             []string
 	}{
-		{"escape", "bigquery://user:" + password + "@localhost/project%zz?token=" + token, "invalid URL escape"},
-		{"port", "bigquery://user:" + password + "@localhost:bad/project?token=" + token, "invalid port"},
-		{"missing userinfo separator and host", "bigquery://user:" + password + "/project?token=" + token, "invalid port"},
+		{"escape", "bigquery://user:" + password + "@localhost/project%zz?token=" + token, "invalid URL escape", nil},
+		{"port", "bigquery://user:" + password + "@localhost:bad/project?token=" + token, "invalid port", nil},
+		{"missing userinfo separator and host", "bigquery://user:" + password + "/project?token=" + token, "invalid port", nil},
+		{"auth credentials file escape", "bigquery://localhost/project?OAuthType=1&AuthCredentials=/path/%ZZ/" + token, "invalid BigQuery URI query format: invalid URL escape", []string{"%ZZ"}},
+		{"auth credentials json escape", "bigquery://localhost/project?OAuthType=2&AuthCredentials=%7B%22k%22:%22%9G" + token + "%22%7D", "invalid BigQuery URI query format: invalid URL escape", []string{"%9G"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			drv := driver.NewDriver(memory.DefaultAllocator)
@@ -2022,6 +2176,9 @@ func TestInvalidURIDoesNotExposeSecrets(t *testing.T) {
 			assert.NotContains(t, err.Error(), password)
 			assert.NotContains(t, err.Error(), token)
 			assert.NotContains(t, err.Error(), tc.uri)
+			for _, s := range tc.forbidden {
+				assert.NotContains(t, err.Error(), s)
+			}
 			assert.Contains(t, err.Error(), tc.diagnostic)
 			var adbcErr adbc.Error
 			require.ErrorAs(t, err, &adbcErr)
@@ -2073,6 +2230,13 @@ func TestBigQueryURIParsing(t *testing.T) {
 			expectedCredentials: "/path/to/key.json",
 		},
 		{
+			name:                "service account json file with encoded percent and plus",
+			uri:                 "bigquery:///my-project-123?OAuthType=1&AuthCredentials=/path/keys%2Bbackup/%25ZZ.json",
+			expectedProjectID:   "my-project-123",
+			expectedAuthType:    driver.OptionValueAuthTypeJSONCredentialFile,
+			expectedCredentials: "/path/keys+backup/%ZZ.json",
+		},
+		{
 			name:                "service account with dataset",
 			uri:                 "bigquery:///my-project-123?OAuthType=1&AuthCredentials=/path/to/key.json&DatasetId=prod",
 			expectedProjectID:   "my-project-123",
@@ -2086,6 +2250,13 @@ func TestBigQueryURIParsing(t *testing.T) {
 			expectedProjectID:   "my-project-123",
 			expectedAuthType:    driver.OptionValueAuthTypeJSONCredentialString,
 			expectedCredentials: `{"type":"service_account"}`,
+		},
+		{
+			name:                "service account json string with encoded percent and plus",
+			uri:                 "bigquery:///my-project-123?OAuthType=2&AuthCredentials=%7B%22type%22%3A%22service_account%22%2C%22private_key%22%3A%22a%2Bb%25ZZ%2Fc%3D%3D%22%7D",
+			expectedProjectID:   "my-project-123",
+			expectedAuthType:    driver.OptionValueAuthTypeJSONCredentialString,
+			expectedCredentials: `{"type":"service_account","private_key":"a+b%ZZ/c=="}`,
 		},
 		{
 			name:                 "user oauth authentication",
@@ -2577,10 +2748,7 @@ func (suite *BigQueryTests) TestOldOptionNames() {
 
 	for _, o := range []opt{
 		{k: "adbc.bigquery.sql.auth_type", v: "adbc.bigquery.sql.auth_type.anonymous", a: new("anonymous")},
-		{k: "adbc.bigquery.sql.auth_credentials", v: "credentials"},
 		{k: "adbc.bigquery.sql.auth.client_id", v: "client"},
-		{k: "adbc.bigquery.sql.auth.client_secret", v: "secret"},
-		{k: "adbc.bigquery.sql.auth.refresh_token", v: "token"},
 		{k: "adbc.bigquery.sql.auth.quota_project", v: "quota"},
 		{k: "adbc.bigquery.sql.impersonate.lifetime", v: "1800s", a: new("30m0s")},
 	} {
@@ -2597,6 +2765,20 @@ func (suite *BigQueryTests) TestOldOptionNames() {
 	}
 
 	for _, o := range []opt{
+		{k: "adbc.bigquery.sql.auth_credentials", v: "credentials"},
+		{k: "adbc.bigquery.sql.auth.client_secret", v: "secret"},
+		{k: "adbc.bigquery.sql.auth.refresh_token", v: "token"},
+	} {
+		suite.Run("connection/writeonly/"+o.k, func() {
+			suite.NoError(cnxnGS.SetOption(ctx, o.k, o.v))
+			_, err := cnxnGS.GetOption(ctx, o.k)
+			var adbcErr adbc.Error
+			suite.Require().ErrorAs(err, &adbcErr)
+			suite.Equal(adbc.StatusNotFound, adbcErr.Code)
+		})
+	}
+
+	for _, o := range []opt{
 		{k: "adbc.bigquery.sql.project_id", a: new(suite.Quirks.catalogName)},
 		{k: "adbc.bigquery.sql.dataset_id", a: new(suite.Quirks.schemaName)},
 	} {
@@ -2604,6 +2786,10 @@ func (suite *BigQueryTests) TestOldOptionNames() {
 			v, err := cnxnGS.GetOption(ctx, o.k)
 			suite.NoError(err)
 			suite.Equal(*o.a, v)
+
+			stmtVal, err := stmtGS.GetOption(ctx, o.k)
+			suite.NoError(err)
+			suite.Equal(*o.a, stmtVal)
 		})
 	}
 
@@ -2614,10 +2800,7 @@ func (suite *BigQueryTests) TestOldOptionNames() {
 
 	for _, o := range []opt{
 		{k: "adbc.bigquery.sql.auth_type", v: "adbc.bigquery.sql.auth_type.anonymous", a: new("anonymous")},
-		{k: "adbc.bigquery.sql.auth_credentials", v: "credentials"},
 		{k: "adbc.bigquery.sql.auth.client_id", v: "client"},
-		{k: "adbc.bigquery.sql.auth.client_secret", v: "secret"},
-		{k: "adbc.bigquery.sql.auth.refresh_token", v: "token"},
 		{k: "adbc.bigquery.sql.auth.quota_project", v: "quota"},
 		{k: "adbc.bigquery.sql.location", v: "US"},
 		{k: "adbc.bigquery.sql.project_id", v: "project"},
@@ -2635,6 +2818,20 @@ func (suite *BigQueryTests) TestOldOptionNames() {
 				expected = *o.a
 			}
 			suite.Equal(expected, v)
+		})
+	}
+
+	for _, o := range []opt{
+		{k: "adbc.bigquery.sql.auth_credentials", v: "credentials"},
+		{k: "adbc.bigquery.sql.auth.client_secret", v: "secret"},
+		{k: "adbc.bigquery.sql.auth.refresh_token", v: "token"},
+	} {
+		suite.Run("database/writeonly/"+o.k, func() {
+			suite.NoError(dbGS.SetOption(ctx, o.k, o.v))
+			_, err := dbGS.GetOption(ctx, o.k)
+			var adbcErr adbc.Error
+			suite.Require().ErrorAs(err, &adbcErr)
+			suite.Equal(adbc.StatusNotFound, adbcErr.Code)
 		})
 	}
 }

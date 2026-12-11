@@ -410,7 +410,14 @@ func (c *connectionImpl) GetCurrentDbSchema(ctx context.Context) (string, error)
 
 // SetCurrentCatalog implements driverbase.CurrentNamespacer.
 func (c *connectionImpl) SetCurrentCatalog(ctx context.Context, value string) error {
-	// TODO: is this really possible? we may have to recreate client
+	if value == "" || strings.TrimSpace(value) != value || value == bigquery.DetectProjectID {
+		return adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  fmt.Sprintf("[bq] invalid catalog name %q", value),
+		}
+	}
+	// Update the default data catalog without recreating c.client so the
+	// connection preserves its original job/billing project and active handles.
 	c.catalog = value
 	return nil
 }
@@ -700,14 +707,13 @@ func (c *connectionImpl) GetOption(ctx context.Context, key string) (string, err
 		return c.authType, nil
 	case OptionAuthCredentialsType:
 		return string(c.credentialsType), nil
-	case OptionAuthCredentials:
-		return c.credentials, nil
+	case OptionAuthCredentials, OptionAuthClientSecret, OptionAuthRefreshToken:
+		return "", adbc.Error{
+			Code: adbc.StatusNotFound,
+			Msg:  fmt.Sprintf("[bq] option '%s' is write-only", key),
+		}
 	case OptionAuthClientID:
 		return c.clientID, nil
-	case OptionAuthClientSecret:
-		return c.clientSecret, nil
-	case OptionAuthRefreshToken:
-		return c.refreshToken, nil
 	case OptionAuthQuotaProject:
 		return c.quotaProject, nil
 	case OptionProjectID:
@@ -874,17 +880,29 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		if strings.TrimSpace(c.credentials) == "" {
 			return adbc.Error{
 				Code: adbc.StatusInvalidArgument,
-				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty for %s", OptionAuthCredentials, c.authType),
+				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthCredentials),
 			}
 		}
-		credBytes, err := os.ReadFile(c.credentials)
+		if strings.HasPrefix(strings.TrimSpace(c.credentials), "{") {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  "[bq] credential file path appears to be inline JSON; use json_credential_string auth type",
+			}
+		}
+		if strings.ContainsAny(c.credentials, "\r\n") {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  "[bq] credential file path must be a single-line file path",
+			}
+		}
+		data, err := readCredentialFile(c.credentials)
 		if err != nil {
 			return adbc.Error{
 				Code: adbc.StatusInvalidArgument,
-				Msg:  fmt.Sprintf("[bq] failed to read credential file %q: %s", c.credentials, err.Error()),
+				Msg:  fmt.Sprintf("[bq] failed to read credential file: %s", err.Error()),
 			}
 		}
-		detected, err := detectCredentialTypeFromJSON(credBytes)
+		detected, err := detectCredentialTypeFromJSON(data)
 		if err != nil {
 			return adbc.Error{
 				Code: adbc.StatusInvalidArgument,
@@ -903,12 +921,12 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		}
 		c.credentialsType = credType
 		c.Logger.Debug("Using JSON credential file", "file", c.credentials, "credentialType", string(credType))
-		authOptions = append(authOptions, option.WithAuthCredentialsJSON(credType, credBytes))
+		authOptions = append(authOptions, option.WithAuthCredentialsJSON(credType, data))
 	case OptionValueAuthTypeJSONCredentialString:
 		if strings.TrimSpace(c.credentials) == "" {
 			return adbc.Error{
 				Code: adbc.StatusInvalidArgument,
-				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty for %s", OptionAuthCredentials, c.authType),
+				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthCredentials),
 			}
 		}
 		detected, err := detectCredentialTypeFromJSON([]byte(c.credentials))
@@ -1044,6 +1062,7 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 
 	c.client = client
 	c.storageAuthOptions = storageAuthOptions
+	c.catalog = client.Project()
 	return nil
 }
 
@@ -1510,6 +1529,22 @@ func (c *connectionImpl) getAccessToken() (*bigQueryTokenResponse, error) {
 	}
 
 	return &tokenResponse, nil
+}
+
+func readCredentialFile(filename string) ([]byte, error) {
+	data, err := os.ReadFile(filename)
+	if err != nil {
+		if pathErr, ok := errors.AsType[*os.PathError](err); ok {
+			return nil, pathErr.Err
+		}
+		return nil, err
+	}
+	// google.golang.org/api treats an empty byte slice in WithAuthCredentialsJSON
+	// as unset and falls back to ADC, so reject empty or whitespace-only files here.
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, errors.New("credential file is empty")
+	}
+	return data, nil
 }
 
 func detectCredentialTypeFromJSON(data []byte) (option.CredentialsType, error) {

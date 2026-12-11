@@ -24,6 +24,7 @@ package bigquery
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -125,14 +126,13 @@ func (d *databaseImpl) GetOption(ctx context.Context, key string) (string, error
 		return d.authType, nil
 	case OptionAuthCredentialsType:
 		return string(d.credentialsType), nil
-	case OptionAuthCredentials:
-		return d.credentials, nil
+	case OptionAuthCredentials, OptionAuthClientSecret, OptionAuthRefreshToken:
+		return "", adbc.Error{
+			Code: adbc.StatusNotFound,
+			Msg:  fmt.Sprintf("[bq] option '%s' is write-only", key),
+		}
 	case OptionAuthClientID:
 		return d.clientID, nil
-	case OptionAuthClientSecret:
-		return d.clientSecret, nil
-	case OptionAuthRefreshToken:
-		return d.refreshToken, nil
 	case OptionAuthQuotaProject:
 		return d.quotaProject, nil
 	case OptionLocation:
@@ -382,7 +382,20 @@ func ParseBigQueryURIToParams(uri string) (map[string]string, error) {
 	// Store endpoint as hostname:port (Google client library handles https:// internally)
 	params[OptionEndpoint] = endpoint
 
-	queryParams := parsedURI.Query()
+	queryParams, err := url.ParseQuery(parsedURI.RawQuery)
+	if err != nil {
+		msg := "[bq] invalid BigQuery URI query format"
+		if _, ok := errors.AsType[url.EscapeError](err); ok {
+			msg = "[bq] invalid BigQuery URI query format: invalid URL escape"
+		} else if err.Error() == "invalid semicolon separator in query" ||
+			err.Error() == "number of URL query parameters exceeded limit" {
+			msg = fmt.Sprintf("[bq] invalid BigQuery URI query format: %s", err.Error())
+		}
+		return nil, adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  msg,
+		}
+	}
 
 	oauthTypeStr := queryParams.Get("OAuthType")
 	if oauthTypeStr != "" {
@@ -397,8 +410,12 @@ func ParseBigQueryURIToParams(uri string) (map[string]string, error) {
 		switch oauthType {
 		case 0:
 			params[OptionAuthType] = OptionValueAuthTypeAppDefaultCredentials
-		case 1:
-			params[OptionAuthType] = OptionValueAuthTypeJSONCredentialFile
+		case 1, 2:
+			if oauthType == 1 {
+				params[OptionAuthType] = OptionValueAuthTypeJSONCredentialFile
+			} else {
+				params[OptionAuthType] = OptionValueAuthTypeJSONCredentialString
+			}
 
 			authCredentials := queryParams.Get("AuthCredentials")
 			if authCredentials == "" {
@@ -408,34 +425,7 @@ func ParseBigQueryURIToParams(uri string) (map[string]string, error) {
 				}
 			}
 
-			decodedCreds, err := url.QueryUnescape(authCredentials)
-			if err != nil {
-				return nil, adbc.Error{
-					Code: adbc.StatusInvalidArgument,
-					Msg:  fmt.Sprintf("[bq] invalid AuthCredentials format: %v", err),
-				}
-			}
-			params[OptionAuthCredentials] = decodedCreds
-			queryParams.Del("AuthCredentials")
-		case 2:
-			params[OptionAuthType] = OptionValueAuthTypeJSONCredentialString
-
-			authCredentials := queryParams.Get("AuthCredentials")
-			if authCredentials == "" {
-				return nil, adbc.Error{
-					Code: adbc.StatusInvalidArgument,
-					Msg:  "[bq] AuthCredentials required for service account authentication",
-				}
-			}
-
-			decodedCreds, err := url.QueryUnescape(authCredentials)
-			if err != nil {
-				return nil, adbc.Error{
-					Code: adbc.StatusInvalidArgument,
-					Msg:  fmt.Sprintf("[bq] invalid AuthCredentials format: %v", err),
-				}
-			}
-			params[OptionAuthCredentials] = decodedCreds
+			params[OptionAuthCredentials] = authCredentials
 			queryParams.Del("AuthCredentials")
 		case 3:
 			params[OptionAuthType] = OptionValueAuthTypeUserAuthentication

@@ -37,6 +37,10 @@ namespace AdbcDrivers.BigQuery.MockServer
 
         public int CreateReadSessionCallCount => Volatile.Read(ref _createReadSessionCallCount);
 
+        public string? LastCreateReadSessionParent { get; private set; }
+
+        public string? LastCreateReadSessionTable { get; private set; }
+
         /// <summary>
         /// Default Arrow schema bytes returned when no table-specific config is found.
         /// </summary>
@@ -82,6 +86,8 @@ namespace AdbcDrivers.BigQuery.MockServer
         public override Task<ReadSession> CreateReadSession(CreateReadSessionRequest request, ServerCallContext context)
         {
             Interlocked.Increment(ref _createReadSessionCallCount);
+            LastCreateReadSessionParent = request.Parent;
+            LastCreateReadSessionTable = request.ReadSession.Table;
             string tableName = request.ReadSession.Table;
 
             if (_sessions.TryGetValue(tableName, out var session))
