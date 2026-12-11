@@ -47,14 +47,14 @@ type storageWriteBulkIngestImpl struct {
 	queryConfig bigquery.QueryConfig
 	client      *bigquery.Client
 
-	casts           []*compute.CastOptions
-	writeClient     *storage.BigQueryWriteClient
-	table           *bigquery.Table
-	tableReference  string
-	streamName      string
-	appendStream    storagepb.BigQueryWrite_AppendRowsClient
-	offset          int64
-	customUserAgent string
+	casts              []*compute.CastOptions
+	writeClient        *storage.BigQueryWriteClient
+	table              *bigquery.Table
+	tableReference     string
+	streamName         string
+	appendStream       storagepb.BigQueryWrite_AppendRowsClient
+	offset             int64
+	storageAuthOptions []option.ClientOption
 }
 
 func appendRowsError(rpcStatus *statuspb.Status) error {
@@ -107,6 +107,12 @@ func (impl *storageWriteBulkIngestImpl) createWriteStream(ctx context.Context) e
 }
 
 func (impl *storageWriteBulkIngestImpl) Init(ctx context.Context) error {
+	if len(impl.storageAuthOptions) == 0 {
+		return adbc.Error{
+			Code: adbc.StatusInvalidState,
+			Msg:  "[bq] storage write client options not initialized",
+		}
+	}
 	table, err := resolveIngestTable(impl.client, &impl.options, impl.queryConfig)
 	if err != nil {
 		return err
@@ -164,8 +170,7 @@ func (impl *storageWriteBulkIngestImpl) Init(ctx context.Context) error {
 		md := impl.schema.Metadata()
 		impl.schema = arrow.NewSchema(fields, &md)
 	}
-	driverUserAgent := stringToCustomUserAgent(impl.customUserAgent)
-	writeClient, err := storage.NewBigQueryWriteClient(ctx, option.WithUserAgent(driverUserAgent))
+	writeClient, err := storage.NewBigQueryWriteClient(ctx, impl.storageAuthOptions...)
 	if err != nil {
 		return errToAdbcErr(adbc.StatusIO, err, "create storage write client")
 	}

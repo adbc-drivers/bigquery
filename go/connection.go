@@ -100,7 +100,8 @@ type connectionImpl struct {
 	// once; see tableMetadataConcurrency.
 	tableMetadataLimit *semaphore.Weighted
 
-	client *bigquery.Client
+	client             *bigquery.Client
+	storageAuthOptions []option.ClientOption
 }
 
 func (c *connectionImpl) GetCatalogs(ctx context.Context, catalogFilter *string) ([]string, error) {
@@ -876,7 +877,7 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 	// First, establish base authentication
 	switch c.authType {
 	case OptionValueAuthTypeJSONCredentialFile:
-		if c.credentials == "" {
+		if strings.TrimSpace(c.credentials) == "" {
 			return adbc.Error{
 				Code: adbc.StatusInvalidArgument,
 				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthCredentials),
@@ -901,16 +902,21 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 				Msg:  fmt.Sprintf("[bq] failed to read credential file: %s", err.Error()),
 			}
 		}
-		credType := c.credentialsType
-		if credType == "" {
-			// Auto-detect credential type from the JSON file
-			detected, err := detectCredentialTypeFromJSON(data)
-			if err != nil {
-				return adbc.Error{
-					Code: adbc.StatusInvalidArgument,
-					Msg:  fmt.Sprintf("[bq] failed to detect credential type from file %q: %s", c.credentials, err.Error()),
-				}
+		detected, err := detectCredentialTypeFromJSON(data)
+		if err != nil {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] failed to detect credential type from file %q: %s", c.credentials, err.Error()),
 			}
+		}
+		credType := c.credentialsType
+		if credType != "" && detected != credType {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] credential file %q has type %q, expected %q", c.credentials, detected, credType),
+			}
+		}
+		if credType == "" {
 			credType = detected
 		}
 		c.credentialsType = credType
@@ -923,15 +929,21 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthCredentials),
 			}
 		}
-		credType := c.credentialsType
-		if credType == "" {
-			detected, err := detectCredentialTypeFromJSON([]byte(c.credentials))
-			if err != nil {
-				return adbc.Error{
-					Code: adbc.StatusInvalidArgument,
-					Msg:  fmt.Sprintf("[bq] failed to detect credential type from JSON: %s", err.Error()),
-				}
+		detected, err := detectCredentialTypeFromJSON([]byte(c.credentials))
+		if err != nil {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] failed to detect credential type from JSON: %s", err.Error()),
 			}
+		}
+		credType := c.credentialsType
+		if credType != "" && detected != credType {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] credential JSON has type %q, expected %q", detected, credType),
+			}
+		}
+		if credType == "" {
 			credType = detected
 		}
 		c.credentialsType = credType
@@ -963,6 +975,12 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		// Use Application Default Credentials (default behavior)
 		// No additional options needed - ADC is used by default
 	case OptionValueAuthTypeAnonymous:
+		if c.hasImpersonationOptions() {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  "[bq] service account impersonation cannot be used with anonymous authentication",
+			}
+		}
 		c.Logger.Debug("Using anonymous authentication")
 		authOptions = append(authOptions, option.WithoutAuthentication())
 	default:
@@ -970,11 +988,6 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 			Code: adbc.StatusInvalidArgument,
 			Msg:  fmt.Sprintf("[bq] unknown auth type: %s", c.authType),
 		}
-	}
-
-	// Set quota project id if configured
-	if c.quotaProject != "" {
-		authOptions = append(authOptions, option.WithQuotaProject(c.quotaProject))
 	}
 
 	// Then, apply impersonation if configured (as a credential transformation layer)
@@ -998,7 +1011,8 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 			Scopes:          c.impersonateScopes,
 			Lifetime:        lifetime,
 		}
-		tokenSource, err := impersonate.CredentialsTokenSource(ctx, impCfg)
+		impOpts := c.impersonationAuthOptions(authOptions)
+		tokenSource, err := impersonate.CredentialsTokenSource(ctx, impCfg, impOpts...)
 		if err != nil {
 			return adbc.Error{
 				Code: adbc.StatusInvalidArgument,
@@ -1009,8 +1023,13 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		authOptions = []option.ClientOption{option.WithTokenSource(tokenSource)}
 	}
 
+	// Set quota project id after impersonation so it applies to BigQuery and Storage clients alike
+	if c.quotaProject != "" {
+		authOptions = append(authOptions, option.WithQuotaProject(c.quotaProject))
+	}
+
 	// Add custom endpoint if specified for BigQuery API client
-	bigQueryAuthOptions := authOptions
+	bigQueryAuthOptions := slices.Clone(authOptions)
 	if c.endpoint != "" {
 		bigQueryAuthOptions = append(bigQueryAuthOptions, option.WithEndpoint(c.endpoint))
 	}
@@ -1028,7 +1047,7 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 	}
 
 	// Use original authOptions without custom endpoint for Storage Read API
-	storageAuthOptions := authOptions
+	storageAuthOptions := slices.Clone(authOptions)
 	storageAuthOptions = append(storageAuthOptions, option.WithUserAgent(driverUserAgent))
 	if c.storageEndpoint != "" {
 		storageAuthOptions = append(storageAuthOptions, option.WithEndpoint(c.storageEndpoint))
@@ -1037,12 +1056,26 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 	}
 	err = client.EnableStorageReadClient(ctx, storageAuthOptions...)
 	if err != nil {
+		_ = client.Close()
 		return errToAdbcErr(adbc.StatusIO, err, "enable storage read client")
 	}
 
 	c.client = client
+	c.storageAuthOptions = storageAuthOptions
 	c.catalog = client.Project()
 	return nil
+}
+
+func (c *connectionImpl) getStorageAuthOptions() []option.ClientOption {
+	return slices.Clone(c.storageAuthOptions)
+}
+
+func (c *connectionImpl) impersonationAuthOptions(baseOpts []option.ClientOption) []option.ClientOption {
+	impOpts := slices.Clone(baseOpts)
+	if c.quotaProject != "" {
+		impOpts = append(impOpts, option.WithQuotaProject(c.quotaProject))
+	}
+	return impOpts
 }
 
 func (c *connectionImpl) hasImpersonationOptions() bool {
