@@ -24,13 +24,18 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 
@@ -529,12 +534,32 @@ func TestStatementGetOptionDelegatesWriteOnlyAuthOptions(t *testing.T) {
 	}
 }
 
+func testServiceAccountJSON(t *testing.T) []byte {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	keyBytes, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+	pemKey := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyBytes})
+
+	credJSON, err := json.Marshal(map[string]string{
+		"type":         "service_account",
+		"project_id":   "test-project",
+		"client_email": "test@test-project.iam.gserviceaccount.com",
+		"private_key":  string(pemKey),
+		"token_uri":    "https://oauth2.googleapis.com/token",
+	})
+	require.NoError(t, err)
+	return credJSON
+}
+
 func TestNewClientCredentialFileErrorsAndDebugLogs(t *testing.T) {
 	const (
-		inlineJSONMarker = "inline-json-marker"
-		multilineMarker  = "multiline-marker"
-		shortTokenMarker = "short-access-token-sentinel"
-		longBlobMarker   = "long-blob-marker"
+		inlineJSONMarker      = "inline-json-marker"
+		multilineMarker       = "multiline-marker"
+		shortTokenMarker      = "short-access-token-sentinel"
+		longBlobMarker        = "long-blob-marker"
+		oversizedInlineMarker = "oversized-inline-marker"
 	)
 	inlineJSON := `{"type":"service_account","private_key":"` + inlineJSONMarker + `"}`
 	multilineCred := "first-line\n" + multilineMarker
@@ -549,6 +574,14 @@ func TestNewClientCredentialFileErrorsAndDebugLogs(t *testing.T) {
 
 	invalidJSONFile := filepath.Join(t.TempDir(), "invalid-json.json")
 	require.NoError(t, os.WriteFile(invalidJSONFile, []byte(`not-json`), 0o600))
+
+	oversizedFile := filepath.Join(t.TempDir(), "large-cred.json")
+	require.NoError(t, os.WriteFile(oversizedFile, bytes.Repeat([]byte("a"), maxCredentialSize+1), 0o600))
+
+	credDir := filepath.Join(t.TempDir(), "dir-cred")
+	require.NoError(t, os.Mkdir(credDir, 0o700))
+
+	oversizedString := `{"type":"service_account","private_key":"` + oversizedInlineMarker + strings.Repeat("a", maxCredentialSize) + `"}`
 
 	cases := []struct {
 		name            string
@@ -662,6 +695,36 @@ func TestNewClientCredentialFileErrorsAndDebugLogs(t *testing.T) {
 			credentials: invalidJSONFile,
 			wantErrSubs: []string{"failed to detect credential type from file", "invalid-json.json"},
 		},
+		{
+			name:            "oversized file with explicit credential type",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     oversizedFile,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"exceeds maximum size"},
+			forbidden:       "large-cred.json",
+		},
+		{
+			name:            "directory file path",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     credDir,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"must be a regular file"},
+			forbidden:       "dir-cred",
+		},
+		{
+			name:            "oversized JSON string with explicit credential type",
+			authType:        OptionValueAuthTypeJSONCredentialString,
+			credentials:     oversizedString,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"exceeds maximum size"},
+			forbidden:       oversizedInlineMarker,
+		},
+		{
+			name:        "oversized whitespace JSON string",
+			authType:    OptionValueAuthTypeJSONCredentialString,
+			credentials: strings.Repeat(" ", maxCredentialSize+1),
+			wantErrSubs: []string{"exceeds maximum size"},
+		},
 	}
 
 	for _, tc := range cases {
@@ -691,20 +754,7 @@ func TestNewClientCredentialFileErrorsAndDebugLogs(t *testing.T) {
 	}
 
 	t.Run("valid file logs file path after successful read", func(t *testing.T) {
-		key, err := rsa.GenerateKey(rand.Reader, 2048)
-		require.NoError(t, err)
-		keyBytes, err := x509.MarshalPKCS8PrivateKey(key)
-		require.NoError(t, err)
-		pemKey := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyBytes})
-
-		credJSON, err := json.Marshal(map[string]string{
-			"type":         "service_account",
-			"project_id":   "test-project",
-			"client_email": "test@test-project.iam.gserviceaccount.com",
-			"private_key":  string(pemKey),
-			"token_uri":    "https://oauth2.googleapis.com/token",
-		})
-		require.NoError(t, err)
+		credJSON := testServiceAccountJSON(t)
 
 		validFile := filepath.Join(t.TempDir(), "valid-sa.json")
 		require.NoError(t, os.WriteFile(validFile, credJSON, 0o600))
@@ -727,5 +777,145 @@ func TestNewClientCredentialFileErrorsAndDebugLogs(t *testing.T) {
 		require.Contains(t, logs, "Using JSON credential file")
 		require.Contains(t, logs, "valid-sa.json")
 		require.Contains(t, logs, "credentialType=service_account")
+	})
+
+	t.Run("exact max-size JSON string boundary", func(t *testing.T) {
+		credJSON := testServiceAccountJSON(t)
+		exactCred := string(credJSON) + strings.Repeat(" ", maxCredentialSize-len(credJSON))
+		require.Len(t, exactCred, maxCredentialSize)
+
+		c := &connectionImpl{
+			Logger:      quietLogger(),
+			catalog:     "test-project",
+			authType:    OptionValueAuthTypeJSONCredentialString,
+			credentials: exactCred,
+		}
+		require.NoError(t, c.newClient(context.Background()))
+		defer testutil.CheckedClose(t, c.client)
+
+		cOver := &connectionImpl{
+			Logger:      quietLogger(),
+			catalog:     "test-project",
+			authType:    OptionValueAuthTypeJSONCredentialString,
+			credentials: exactCred + " ",
+		}
+		err := cOver.newClient(context.Background())
+		requireStatus(t, err, adbc.StatusInvalidArgument)
+		require.Contains(t, err.Error(), "exceeds maximum size")
+	})
+}
+
+func TestReadCredentialFileBoundsAndMode(t *testing.T) {
+	t.Run("symlink_to_regular_file", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target.json")
+		link := filepath.Join(dir, "link.json")
+		want := []byte(`{"type":"service_account"}`)
+		require.NoError(t, os.WriteFile(target, want, 0o600))
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("os.Symlink unavailable: %v", err)
+		}
+
+		got, err := readCredentialFile(link)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	})
+
+	t.Run("exact_max_size", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "exact.json")
+		want := bytes.Repeat([]byte("a"), maxCredentialSize)
+		require.NoError(t, os.WriteFile(path, want, 0o600))
+
+		got, err := readCredentialFile(path)
+		require.NoError(t, err)
+		require.Len(t, got, maxCredentialSize)
+	})
+
+	t.Run("named_pipe", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX FIFOs are not supported on Windows")
+		}
+		mkfifoPath, err := exec.LookPath("mkfifo")
+		if err != nil {
+			t.Skip("mkfifo not available on this platform")
+		}
+		fifo := filepath.Join(t.TempDir(), "cred-pipe.json")
+		require.NoError(t, exec.Command(mkfifoPath, fifo).Run())
+
+		done := make(chan error, 1)
+		go func() {
+			_, readErr := readCredentialFile(fifo)
+			done <- readErr
+		}()
+
+		select {
+		case err := <-done:
+			require.Error(t, err)
+			require.Contains(t, err.Error(), "must be a regular file")
+			require.NotContains(t, err.Error(), "cred-pipe.json")
+		case <-time.After(2 * time.Second):
+			// Unblock any reader stuck in open(O_RDONLY) so the goroutine exits cleanly.
+			if w, openErr := os.OpenFile(fifo, os.O_WRONLY|syscall.O_NONBLOCK, 0); openErr == nil {
+				_ = w.Close()
+				select {
+				case readErr := <-done:
+					t.Fatalf("readCredentialFile blocked on named pipe (unblocked with: %v)", readErr)
+				case <-time.After(500 * time.Millisecond):
+				}
+			}
+			t.Fatal("readCredentialFile blocked on named pipe")
+		}
+	})
+
+	t.Run("device_files", func(t *testing.T) {
+		paths := []string{os.DevNull}
+		if _, err := os.Stat("/dev/zero"); err == nil {
+			paths = append(paths, "/dev/zero")
+		}
+		for _, devPath := range paths {
+			done := make(chan error, 1)
+			go func() {
+				_, readErr := readCredentialFile(devPath)
+				done <- readErr
+			}()
+			select {
+			case err := <-done:
+				require.Error(t, err)
+				require.Contains(t, err.Error(), "must be a regular file")
+				require.NotContains(t, err.Error(), devPath)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("readCredentialFile blocked on %s", devPath)
+			}
+		}
+	})
+
+	t.Run("missing_file_preserves_not_exist", func(t *testing.T) {
+		missing := filepath.Join(t.TempDir(), "missing-read-cred.json")
+		_, err := readCredentialFile(missing)
+		require.ErrorIs(t, err, fs.ErrNotExist)
+		require.NotContains(t, err.Error(), "missing-read-cred.json")
+	})
+
+	t.Run("bounded_reader_stops_at_limit", func(t *testing.T) {
+		buf := bytes.Repeat([]byte("a"), maxCredentialSize*4)
+		r := bytes.NewReader(buf)
+		_, err := readBoundedCredential(r)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "exceeds maximum size")
+		require.Equal(t, maxCredentialSize+1, len(buf)-r.Len())
+	})
+
+	t.Run("error_unwrapping", func(t *testing.T) {
+		_, err := readBoundedCredential(iotest.ErrReader(&os.PathError{
+			Op: "read", Path: "/private/cred.json", Err: fs.ErrPermission,
+		}))
+		require.ErrorIs(t, err, fs.ErrPermission)
+		require.NotContains(t, err.Error(), "/private/cred.json")
+
+		_, err = readBoundedCredential(iotest.ErrReader(errors.New("raw detail /private/cred.json")))
+		require.EqualError(t, err, "unexpected I/O error")
+
+		err = unwrapCredentialFileError(&os.PathError{Op: "open", Path: "/private/cred.json"})
+		require.EqualError(t, err, "unexpected I/O error")
 	})
 }

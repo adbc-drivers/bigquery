@@ -30,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -37,6 +38,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"cloud.google.com/go/bigquery"
@@ -917,6 +919,12 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		c.Logger.Debug("Using JSON credential file", "file", c.credentials, "credentialType", string(credType))
 		authOptions = append(authOptions, option.WithAuthCredentialsJSON(credType, data))
 	case OptionValueAuthTypeJSONCredentialString:
+		if len(c.credentials) > maxCredentialSize {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] `%s` exceeds maximum size of %d bytes", OptionAuthCredentials, maxCredentialSize),
+			}
+		}
 		if strings.TrimSpace(c.credentials) == "" {
 			return adbc.Error{
 				Code: adbc.StatusInvalidArgument,
@@ -1498,13 +1506,27 @@ func (c *connectionImpl) getAccessToken() (*bigQueryTokenResponse, error) {
 	return &tokenResponse, nil
 }
 
-func readCredentialFile(filename string) ([]byte, error) {
-	data, err := os.ReadFile(filename)
+const (
+	maxCredentialSize = 1 << 20 // 1 MiB
+	// Explicitly exclude non-regular file types instead of !Mode().IsRegular()
+	// so Windows reparse-point-backed regular files (fs.ModeIrregular) remain readable.
+	disallowedCredentialFileMode = fs.ModeDir | fs.ModeNamedPipe | fs.ModeSocket | fs.ModeDevice | fs.ModeCharDevice
+)
+
+func unwrapCredentialFileError(err error) error {
+	if pathErr, ok := errors.AsType[*os.PathError](err); ok && pathErr.Err != nil {
+		return pathErr.Err
+	}
+	return errors.New("unexpected I/O error")
+}
+
+func readBoundedCredential(r io.Reader) ([]byte, error) {
+	data, err := io.ReadAll(io.LimitReader(r, maxCredentialSize+1))
 	if err != nil {
-		if pathErr, ok := errors.AsType[*os.PathError](err); ok {
-			return nil, pathErr.Err
-		}
-		return nil, err
+		return nil, unwrapCredentialFileError(err)
+	}
+	if len(data) > maxCredentialSize {
+		return nil, fmt.Errorf("credential file exceeds maximum size of %d bytes", maxCredentialSize)
 	}
 	// google.golang.org/api treats an empty byte slice in WithAuthCredentialsJSON
 	// as unset and falls back to ADC, so reject empty or whitespace-only files here.
@@ -1512,6 +1534,27 @@ func readCredentialFile(filename string) ([]byte, error) {
 		return nil, errors.New("credential file is empty")
 	}
 	return data, nil
+}
+
+func readCredentialFile(filename string) ([]byte, error) {
+	// Open non-blocking so special files like FIFOs do not block before f.Stat().
+	f, err := os.OpenFile(filename, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, unwrapCredentialFileError(err)
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, unwrapCredentialFileError(err)
+	}
+	if info.Mode()&disallowedCredentialFileMode != 0 {
+		return nil, errors.New("credential file must be a regular file")
+	}
+	if info.Size() > maxCredentialSize {
+		return nil, fmt.Errorf("credential file exceeds maximum size of %d bytes", maxCredentialSize)
+	}
+	return readBoundedCredential(f)
 }
 
 func detectCredentialTypeFromJSON(data []byte) (option.CredentialsType, error) {
