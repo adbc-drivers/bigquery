@@ -1564,6 +1564,11 @@ namespace AdbcDrivers.BigQuery.Tests
         [InlineData("..")]
         [InlineData("../escape")]
         [InlineData("sub/../../escape")]
+        [InlineData("../Traces/child")]
+        [InlineData("child/../other")]
+        [InlineData("child/..")]
+        [InlineData("..\\Traces\\child")]
+        [InlineData("child\\..\\other")]
         [InlineData("sub\0evil")]
         public void Constructor_InvalidOrTraversingAdbcFileLocation_ThrowsArgumentException(string invalidLocation)
         {
@@ -1573,6 +1578,26 @@ namespace AdbcDrivers.BigQuery.Tests
 
             ArgumentException ex = Assert.Throws<ArgumentException>(() => new BigQueryConnection(props));
             Assert.Contains(ListenersOptions.AdbcFile.Location, ex.Message);
+        }
+
+        [Fact]
+        public void ResolveValidatedTracesLocation_RootedParentTraversalLandingInsideRoot_ThrowsArgumentException()
+        {
+            string defaultRoot = BigQueryConnection.GetDefaultTracesLocation();
+            string rootedParentAndBack = Path.Combine(defaultRoot, "..", Path.GetFileName(defaultRoot), "child");
+            string rootedChildParentSibling = Path.Combine(defaultRoot, "child", "..", "other");
+
+            ArgumentException ex1 = Assert.Throws<ArgumentException>(
+                () => BigQueryConnection.ResolveValidatedTracesLocation(rootedParentAndBack, defaultRoot));
+            Assert.Contains(ListenersOptions.AdbcFile.Location, ex1.Message);
+
+            ArgumentException ex2 = Assert.Throws<ArgumentException>(
+                () => BigQueryConnection.ResolveValidatedTracesLocation(rootedChildParentSibling, defaultRoot));
+            Assert.Contains(ListenersOptions.AdbcFile.Location, ex2.Message);
+
+            // Folder names that merely contain ".." (not a ".." path segment) remain valid.
+            string expectedDotPairDir = Path.Combine(defaultRoot, "v1..v2");
+            Assert.Equal(expectedDotPairDir, BigQueryConnection.ResolveValidatedTracesLocation("v1..v2", defaultRoot));
         }
 
         [Fact]
@@ -1835,6 +1860,85 @@ namespace AdbcDrivers.BigQuery.Tests
                                 !string.Equals(f, legacySiblingFile, StringComparison.Ordinal))
                     .ToArray();
                 Assert.NotEmpty(connBFiles);
+            }
+            finally
+            {
+                if (Directory.Exists(traceDir))
+                {
+                    Directory.Delete(traceDir, recursive: true);
+                }
+            }
+        }
+
+        [Fact]
+        public void PruneClosedConnectionTraceFiles_BoundsClosedFilesWhilePreservingActiveWritersAndUnrelatedFiles()
+        {
+            string defaultRoot = BigQueryConnection.GetDefaultTracesLocation();
+            string subfolder = "adbc-bq-prune-" + Guid.NewGuid().ToString("N");
+            string traceDir = Path.Combine(defaultRoot, subfolder);
+            Directory.CreateDirectory(traceDir);
+
+            string legacyFile = Path.Combine(traceDir, $"{BigQueryUtils.BigQueryAssemblyName}-trace-2020-01-01-00-00-00-000000-1.log");
+            File.WriteAllText(legacyFile, "legacy");
+
+            int currentPid = Process.GetCurrentProcess().Id;
+            // Pick a PID that is not running on the host (int.MaxValue is never an active PID on Linux or Windows).
+            const int deadPid = int.MaxValue;
+
+            DateTime baseTime = new DateTime(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            string closedDeadPidOldest = Path.Combine(traceDir, $"{BigQueryUtils.BigQueryAssemblyName}-{Guid.NewGuid():N}-trace-2025-01-01-00-00-01-000000-{deadPid}.log");
+            string closedOld = Path.Combine(traceDir, $"{BigQueryUtils.BigQueryAssemblyName}-{Guid.NewGuid():N}-trace-2025-01-01-00-00-02-000000-{currentPid}.log");
+            string closedMid = Path.Combine(traceDir, $"{BigQueryUtils.BigQueryAssemblyName}-{Guid.NewGuid():N}-trace-2025-01-01-00-00-03-000000-{currentPid}.log");
+            string closedNewest = Path.Combine(traceDir, $"{BigQueryUtils.BigQueryAssemblyName}-{Guid.NewGuid():N}-trace-2025-01-01-00-00-04-000000-{currentPid}.log");
+
+            File.WriteAllText(closedDeadPidOldest, "old-dead");
+            File.SetLastWriteTimeUtc(closedDeadPidOldest, baseTime.AddMinutes(1));
+            File.WriteAllText(closedOld, "old");
+            File.SetLastWriteTimeUtc(closedOld, baseTime.AddMinutes(2));
+            File.WriteAllText(closedMid, "mid");
+            File.SetLastWriteTimeUtc(closedMid, baseTime.AddMinutes(3));
+            File.WriteAllText(closedNewest, "new");
+            File.SetLastWriteTimeUtc(closedNewest, baseTime.AddMinutes(4));
+
+            try
+            {
+                var activeProps = new Dictionary<string, string>
+                {
+                    [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                    [BigQueryParameters.ProjectId] = "test-project",
+                    [ListenersOptions.Exporter] = ListenersOptions.Exporters.AdbcFile,
+                    [ListenersOptions.AdbcFile.Location] = subfolder,
+                };
+
+                string activeFile;
+                using (var activeConn = new BigQueryConnection(activeProps))
+                {
+                    FieldInfo? instanceIdField = typeof(BigQueryConnection).GetField("_traceInstanceId", BindingFlags.NonPublic | BindingFlags.Instance);
+                    string activeInstanceId = (string)instanceIdField!.GetValue(activeConn)!;
+
+                    // Create an older timestamped file owned by the active connection to prove active files
+                    // are protected regardless of age.
+                    activeFile = Path.Combine(traceDir, $"{BigQueryUtils.BigQueryAssemblyName}-{activeInstanceId}-trace-2024-12-31-23-59-59-000000-{currentPid}.log");
+                    File.WriteAllText(activeFile, "active-writer");
+                    File.SetLastWriteTimeUtc(activeFile, baseTime.AddMinutes(-10));
+
+                    BigQueryConnection.PruneClosedConnectionTraceFiles(traceDir, maxRetainedFiles: 2);
+
+                    Assert.True(File.Exists(activeFile), "Active connection's trace file must never be pruned.");
+                    Assert.True(File.Exists(legacyFile), "Unrelated/legacy trace file must never be pruned.");
+                    Assert.True(File.Exists(closedNewest));
+                    Assert.True(File.Exists(closedMid));
+                    Assert.False(File.Exists(closedOld));
+                    Assert.False(File.Exists(closedDeadPidOldest));
+                }
+
+                // Once activeConn is disposed, its files become eligible for bounded closed-connection retention.
+                BigQueryConnection.PruneClosedConnectionTraceFiles(traceDir, maxRetainedFiles: 1);
+
+                Assert.False(File.Exists(activeFile), "Disposed connection's oldest file should be pruned once inactive.");
+                Assert.False(File.Exists(closedMid));
+                Assert.True(File.Exists(closedNewest));
+                Assert.True(File.Exists(legacyFile));
             }
             finally
             {

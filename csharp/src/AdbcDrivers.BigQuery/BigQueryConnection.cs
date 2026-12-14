@@ -22,6 +22,7 @@
 */
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
@@ -68,6 +69,25 @@ namespace AdbcDrivers.BigQuery
         // Note: this needs to be set before the constructor runs
         private readonly string _traceInstanceId = Guid.NewGuid().ToString("N");
         private readonly FileActivityListener? _fileActivityListener;
+        private string? _tracesLocation;
+
+        private static readonly ConcurrentDictionary<string, byte> s_activeTraceInstanceIds =
+            new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly Regex ScopedTraceFilePattern = new Regex(
+            @"\A" + Regex.Escape(BigQueryUtils.BigQueryAssemblyName) + @"-(?<instance>[0-9a-f]{32})-trace-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}-\d{6}-(?<pid>\d+)\.log\z",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
+            TimeSpan.FromMilliseconds(100));
+
+#if NET5_0_OR_GREATER
+        private static readonly Lazy<int> s_currentProcessId = new Lazy<int>(() => Environment.ProcessId, isThreadSafe: true);
+#else
+        private static readonly Lazy<int> s_currentProcessId = new Lazy<int>(() =>
+        {
+            using Process process = Process.GetCurrentProcess();
+            return process.Id;
+        }, isThreadSafe: true);
+#endif
 
         private readonly string infoDriverArrowVersion = BigQueryUtils.GetAssemblyVersion(typeof(IArrowArray));
 
@@ -370,12 +390,13 @@ namespace AdbcDrivers.BigQuery
             }
 
             // Scope the trace file base name to this connection instance so file rotation
-            // only removes files produced by this connection.
+            // only removes files produced by this connection while active.
             string traceFileBaseName = $"{AssemblyName}-{_traceInstanceId}";
+            s_activeTraceInstanceIds[_traceInstanceId] = 0;
 
             // This listener will only listen for activity from this specific connection instance.
             bool shouldListenTo(ActivitySource source) => source.Tags?.Any(t => ReferenceEquals(t.Key, _traceInstanceId)) == true;
-            return FileActivityListener.TryActivateFileListener(
+            bool activated = FileActivityListener.TryActivateFileListener(
                 traceFileBaseName,
                 exporterOption,
                 out fileActivityListener,
@@ -383,6 +404,165 @@ namespace AdbcDrivers.BigQuery
                 tracesLocation: validatedLocation,
                 maxTraceFileSizeKb: maxTraceFileSizeKb,
                 maxTraceFiles: maxTraceFiles);
+
+            if (activated)
+            {
+                _tracesLocation = validatedLocation;
+                if (!string.IsNullOrEmpty(validatedLocation))
+                {
+                    TryPruneClosedConnectionTraceFiles(validatedLocation!);
+                }
+            }
+            else
+            {
+                s_activeTraceInstanceIds.TryRemove(_traceInstanceId, out _);
+            }
+
+            return activated;
+        }
+
+        private readonly struct TraceFileEntry
+        {
+            public TraceFileEntry(FileInfo file, string instanceId, int processId)
+            {
+                File = file;
+                InstanceId = instanceId;
+                ProcessId = processId;
+            }
+
+            public FileInfo File { get; }
+            public string InstanceId { get; }
+            public int ProcessId { get; }
+        }
+
+        private static void TryPruneClosedConnectionTraceFiles(string tracesLocation)
+        {
+            try
+            {
+                PruneClosedConnectionTraceFiles(tracesLocation, BigQueryConstants.MaxAllowedTraceFiles);
+            }
+            catch
+            {
+                // Best-effort cleanup of closed connections' trace files.
+            }
+        }
+
+        /// <summary>
+        /// Enforces bounded retention for trace files left behind by closed connections in
+        /// <paramref name="tracesLocation"/>, deleting the oldest inactive files beyond
+        /// <paramref name="maxRetainedFiles"/> while preserving active writers' files and unrelated files.
+        /// </summary>
+        internal static void PruneClosedConnectionTraceFiles(string tracesLocation, int maxRetainedFiles)
+        {
+            if (maxRetainedFiles < 0 || !Directory.Exists(tracesLocation))
+            {
+                return;
+            }
+
+            DirectoryInfo directory = new DirectoryInfo(tracesLocation);
+            string searchPattern = $"{BigQueryUtils.BigQueryAssemblyName}-*-trace-*.log";
+            var matchedFiles = new List<TraceFileEntry>();
+
+            foreach (FileInfo file in directory.EnumerateFiles(searchPattern, SearchOption.TopDirectoryOnly))
+            {
+                Match match = ScopedTraceFilePattern.Match(file.Name);
+                if (!match.Success)
+                {
+                    continue;
+                }
+
+                if (!int.TryParse(match.Groups["pid"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int pid))
+                {
+                    continue;
+                }
+
+                matchedFiles.Add(new TraceFileEntry(file, match.Groups["instance"].Value, pid));
+            }
+
+            if (matchedFiles.Count <= maxRetainedFiles)
+            {
+                return;
+            }
+
+            int currentPid = s_currentProcessId.Value;
+            var externalProcessAlive = new Dictionary<int, bool>();
+            var closedFiles = new List<FileInfo>();
+
+            foreach (TraceFileEntry entry in matchedFiles)
+            {
+                if (IsTraceFileFromActiveWriter(entry.InstanceId, entry.ProcessId, currentPid, externalProcessAlive))
+                {
+                    continue;
+                }
+
+                closedFiles.Add(entry.File);
+            }
+
+            if (closedFiles.Count <= maxRetainedFiles)
+            {
+                return;
+            }
+
+            List<FileInfo> orderedClosedFiles = closedFiles
+                .OrderByDescending(f => f.LastWriteTimeUtc.Ticks)
+                .ThenByDescending(f => f.Name, StringComparer.Ordinal)
+                .ToList();
+
+            for (int i = orderedClosedFiles.Count - 1; i >= maxRetainedFiles; i--)
+            {
+                try
+                {
+                    orderedClosedFiles[i].Delete();
+                }
+                catch (IOException)
+                {
+                    // Ignore files concurrently locked or removed by another writer/pruner.
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Ignore files locked or owned by another user/process.
+                }
+            }
+        }
+
+        private static bool IsTraceFileFromActiveWriter(
+            string instanceId,
+            int pid,
+            int currentPid,
+            Dictionary<int, bool> externalProcessAlive)
+        {
+            if (pid == currentPid)
+            {
+                return s_activeTraceInstanceIds.ContainsKey(instanceId);
+            }
+
+            if (externalProcessAlive.TryGetValue(pid, out bool isAlive))
+            {
+                return isAlive;
+            }
+
+            isAlive = IsProcessAlive(pid);
+            externalProcessAlive[pid] = isAlive;
+            return isAlive;
+        }
+
+        private static bool IsProcessAlive(int pid)
+        {
+            try
+            {
+                using Process process = Process.GetProcessById(pid);
+                return !process.HasExited;
+            }
+            catch (ArgumentException)
+            {
+                // Process with this PID is not running.
+                return false;
+            }
+            catch
+            {
+                // Treat as active if process status cannot be queried.
+                return true;
+            }
         }
 
         internal static string GetDefaultTracesLocation() =>
@@ -444,6 +624,15 @@ namespace AdbcDrivers.BigQuery
             {
                 throw new ArgumentException(
                     $"The value '{configuredLocation}' for parameter '{ListenersOptions.AdbcFile.Location}' is not a valid directory path.");
+            }
+
+            // Reject parent-directory traversal segments before normalization, even when
+            // normalization would land back inside the traces root (e.g. "../Traces/child" or "child/../other").
+            string[] rawSegments = configuredLocation.Split(new[] { '/', '\\' }, StringSplitOptions.None);
+            if (rawSegments.Any(segment => segment.Equals("..", StringComparison.Ordinal)))
+            {
+                throw new ArgumentException(
+                    $"The value '{configuredLocation}' for parameter '{ListenersOptions.AdbcFile.Location}' cannot contain parent directory traversal segments ('..').");
             }
 
             string candidate;
@@ -2584,7 +2773,19 @@ namespace AdbcDrivers.BigQuery
                         }
                         finally
                         {
-                            base.Dispose(disposing);
+                            try
+                            {
+                                s_activeTraceInstanceIds.TryRemove(_traceInstanceId, out _);
+                                if (!string.IsNullOrEmpty(_tracesLocation))
+                                {
+                                    TryPruneClosedConnectionTraceFiles(_tracesLocation!);
+                                    _tracesLocation = null;
+                                }
+                            }
+                            finally
+                            {
+                                base.Dispose(disposing);
+                            }
                         }
                     }
                 }

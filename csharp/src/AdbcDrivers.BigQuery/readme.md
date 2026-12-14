@@ -373,13 +373,13 @@ The following exporters are supported: `adbcfile`.
 | Tracing Parameters | Description | Default Value |
 | :---               | :---        | :---          |
 | `adbc.traces.exporter` | Exports traces to rotating files in a folder. Supported: `adbcfile` | |
-| `adbc.traces.exporter.adbcfile.location` | The location where ADBC file traces will be stored. Must be within the default traces folder (relative paths are resolved under it; external paths, parent directory traversal, and symbolic links are rejected). | See [File Exporter](#file-exporter) for `adbcfile` |
+| `adbc.traces.exporter.adbcfile.location` | The location where ADBC file traces will be stored. Must be within the default traces folder (relative paths are resolved under it; external paths, `..` parent directory traversal segments, and symbolic links are rejected). | See [File Exporter](#file-exporter) for `adbcfile` |
 | `adbc.traces.exporter.adbcfile.maxtracesizekb` | The maximum size of a single ADBC file trace in kilobytes (valid range: `1`–`10240`). | `1024` |
 | `adbc.traces.exporter.adbcfile.maxtracefiles` | The maximum number of ADBC file traces to retain per connection (valid range: `1`–`999`). | `999` |
 
 #### File Exporter
 
-For the `adbcfile` exporter, rotating trace files are written to a folder scoped to each connection instance so rotation does not delete files created by other connections. The file names are created with the following pattern:
+For the `adbcfile` exporter, rotating trace files are written to a folder scoped to each connection instance so active connections do not delete each other's logs; closed connections' trace files in the folder are retained up to 999 files (oldest pruned first). The file names are created with the following pattern:
 `AdbcDrivers.BigQuery-<connection-id>-trace-<YYYY-MM-DD-HH-mm-ss-ffffff>-<process-id>.log`.
 
 The folder used depends on the platform.
