@@ -1038,7 +1038,6 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 			}
 		}
 
-<<<<<<< HEAD
 		impCfg := c.impersonationConfig()
 		impOpts := c.impersonationAuthOptions(authOptions)
 		tokenSource, err := impersonate.CredentialsTokenSource(ctx, impCfg, impOpts...)

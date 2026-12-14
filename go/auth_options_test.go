@@ -227,7 +227,6 @@ func TestCallerCredentialOptionsRoundTrip(t *testing.T) {
 	ctx := context.Background()
 	opts := map[string]string{
 		OptionAuthType:           OptionValueAuthTypeAccessToken,
-		OptionAuthAccessToken:    "caller-token",
 		OptionImpersonateSubject: "user@example.com",
 	}
 
