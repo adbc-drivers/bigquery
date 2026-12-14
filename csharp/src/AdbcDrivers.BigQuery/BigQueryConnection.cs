@@ -291,6 +291,12 @@ namespace AdbcDrivers.BigQuery
 
         internal string DriverUserAgent { get; private set; }
 
+        internal string? BillingProjectId =>
+            this.properties.TryGetValue(BigQueryParameters.BillingProjectId, out string? billingProjectId) &&
+            !string.IsNullOrEmpty(billingProjectId)
+                ? billingProjectId
+                : null;
+
         internal string? ProjectId
         {
             get
@@ -471,7 +477,8 @@ namespace AdbcDrivers.BigQuery
                 }
 
                 // the billing project can be null if it's not specified
-                if (this.properties.TryGetValue(BigQueryParameters.BillingProjectId, out billingProjectId))
+                billingProjectId = BillingProjectId;
+                if (billingProjectId != null)
                 {
                     activity?.AddBigQueryParameterTag((BigQueryParameters.BillingProjectId), billingProjectId);
                 }
@@ -510,18 +517,13 @@ namespace AdbcDrivers.BigQuery
 
                 SetCredential();
 
-                // When a billing/quota project is supplied explicitly, clear any quota project that may
-                // already be embedded on the credential (e.g. from a service account JSON's
-                // "quota_project_id" field). Otherwise the BigQuery client raises:
-                //     "x-goog-user-project header can only be added through the credential
-                //      or through the <Product>ClientBuilder"
-                // because both the credential and the builder would emit that header.
-                GoogleCredential? modifiedCredential = string.IsNullOrEmpty(billingProjectId) ? Credential : Credential?.CreateWithQuotaProject(null);
-
+                // BillingProjectId (when set) is applied directly to Credential in SetCredential()
+                // via CreateWithQuotaProject, so REST, Storage Read, and Storage Write clients all
+                // emit x-goog-user-project consistently without conflicting builder/credential
+                // QuotaProject settings.
                 BigQueryClientBuilder bigQueryClientBuilder = new BigQueryClientBuilder()
                 {
-                    QuotaProject = billingProjectId,
-                    GoogleCredential = modifiedCredential,
+                    GoogleCredential = Credential,
                     HttpClientFactory = ProxyManager.CreateHttpClientFactory(_proxyConfiguration),
                     ApplicationName = DriverUserAgent
                 };
@@ -694,6 +696,15 @@ namespace AdbcDrivers.BigQuery
                 if (proxyHttpClientFactory != null)
                 {
                     Credential = Credential.CreateWithHttpClientFactory(proxyHttpClientFactory);
+                }
+
+                // When adbc.bigquery.billing_project_id is supplied explicitly, apply it directly
+                // to the credential (overriding any quota_project_id embedded in a JSON key) so
+                // REST (BigQueryClient), Storage Read (BigQueryReadClient), and Storage Write
+                // (BigQueryWriteClient) all emit x-goog-user-project consistently.
+                if (BillingProjectId != null)
+                {
+                    Credential = Credential.CreateWithQuotaProject(BillingProjectId);
                 }
             }, ClassName + "." + nameof(SetCredential));
         }

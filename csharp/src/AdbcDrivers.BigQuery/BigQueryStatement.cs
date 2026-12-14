@@ -383,7 +383,8 @@ namespace AdbcDrivers.BigQuery
                     this.bigQueryConnection.TestStorageEndpoint,
                     this.bigQueryConnection.ProxyConfiguration,
                     this.bigQueryConnection.UniverseDomain,
-                    this.bigQueryConnection.DriverUserAgent);
+                    this.bigQueryConnection.DriverUserAgent,
+                    this.bigQueryConnection.BillingProjectId);
                 clientMgr.UpdateToken = () => Task.Run(() =>
                 {
                     this.bigQueryConnection.SetCredential();
@@ -499,7 +500,12 @@ namespace AdbcDrivers.BigQuery
                     {
                         // Cancelling this step may leave the server with unread streams.
                         jobActivity?.AddBigQueryTag("job.id", context.Job?.Reference.JobId);
-                        return GetArrowReaders(clientMgr, table, results.TableReference.ProjectId, maxStreamCount, jobActivity, context.CancellationToken);
+                        string readSessionProjectId =
+                            !string.IsNullOrEmpty(Client.ProjectId) &&
+                            !string.Equals(Client.ProjectId, BigQueryConstants.DetectProjectId, StringComparison.Ordinal)
+                                ? Client.ProjectId
+                                : results.TableReference.ProjectId;
+                        return GetArrowReaders(clientMgr, table, readSessionProjectId, maxStreamCount, jobActivity, context.CancellationToken);
                     }, ClassName + "." + nameof(ExecuteQueryInternalAsync) + "." + nameof(GetArrowReaders));
                 }
                 IEnumerable<IArrowReader> readers = await ExecuteJobStepWithRetriesAsync(readerCancellationContext, activity, getArrowReadersFunc).ConfigureAwait(false);
@@ -1430,15 +1436,16 @@ namespace AdbcDrivers.BigQuery
                 cancellationToken: context.CancellationToken).ConfigureAwait(false);
         }
 
-        private BigQueryWriteClient CreateBigQueryWriteClient()
+        internal BigQueryWriteClient CreateBigQueryWriteClient(Google.Api.Gax.Grpc.GrpcAdapter? grpcAdapterOverride = null)
         {
             var builder = new BigQueryWriteClientBuilder();
             builder.Settings = new BigQueryWriteSettings
             {
                 CallSettings = Google.Api.Gax.Grpc.CallSettings.FromHeader("user-agent", this.bigQueryConnection.DriverUserAgent)
             };
+            string? billingProjectId = this.bigQueryConnection.BillingProjectId;
             string? endpoint = this.bigQueryConnection.TestStorageEndpoint;
-            Google.Api.Gax.Grpc.GrpcAdapter? grpcAdapter = ProxyManager.CreateGrpcAdapter(this.bigQueryConnection.ProxyConfiguration);
+            Google.Api.Gax.Grpc.GrpcAdapter? grpcAdapter = grpcAdapterOverride ?? ProxyManager.CreateGrpcAdapter(this.bigQueryConnection.ProxyConfiguration);
 
             if (grpcAdapter != null)
             {
@@ -1452,7 +1459,9 @@ namespace AdbcDrivers.BigQuery
             }
             else
             {
-                builder.GoogleCredential = Credential;
+                builder.GoogleCredential = billingProjectId != null
+                    ? Credential.CreateWithQuotaProject(billingProjectId)
+                    : Credential;
 
                 if (this.bigQueryConnection.UniverseDomain != null)
                 {

@@ -57,8 +57,12 @@ def test_service_account_file_uri_parsing(
         auth_type = db.get_option("adbc.bigquery.sql.auth_type")
         assert auth_type == "json_credential_file"
 
-        computed_credentials = db.get_option("adbc.bigquery.sql.auth_credentials")
-        assert computed_credentials == credentials_path
+        with pytest.raises(
+            adbc_driver_manager.ProgrammingError,
+            match="write-only",
+        ) as excinfo:
+            db.get_option("adbc.bigquery.sql.auth_credentials")
+        assert excinfo.value.status_code == adbc_driver_manager.AdbcStatusCode.NOT_FOUND
 
         project_id = db.get_option("adbc.bigquery.sql.project_id")
         assert project_id == "dummyproject"
@@ -83,8 +87,12 @@ def test_service_account_string_uri_parsing(
         auth_type = db.get_option("adbc.bigquery.sql.auth_type")
         assert auth_type == "json_credential_string"
 
-        computed_credentials = db.get_option("adbc.bigquery.sql.auth_credentials")
-        assert computed_credentials == json_credentials
+        with pytest.raises(
+            adbc_driver_manager.ProgrammingError,
+            match="write-only",
+        ) as excinfo:
+            db.get_option("adbc.bigquery.sql.auth_credentials")
+        assert excinfo.value.status_code == adbc_driver_manager.AdbcStatusCode.NOT_FOUND
 
         project_id = db.get_option("adbc.bigquery.sql.project_id")
         assert project_id == "dummyproject"
@@ -119,11 +127,19 @@ def test_user_oauth_uri_parsing(
         computed_client_id = db.get_option("adbc.bigquery.sql.auth.client_id")
         assert computed_client_id == client_id
 
-        computed_client_secret = db.get_option("adbc.bigquery.sql.auth.client_secret")
-        assert computed_client_secret == client_secret
+        with pytest.raises(
+            adbc_driver_manager.ProgrammingError,
+            match="write-only",
+        ) as excinfo:
+            db.get_option("adbc.bigquery.sql.auth.client_secret")
+        assert excinfo.value.status_code == adbc_driver_manager.AdbcStatusCode.NOT_FOUND
 
-        computed_refresh_token = db.get_option("adbc.bigquery.sql.auth.refresh_token")
-        assert computed_refresh_token == refresh_token
+        with pytest.raises(
+            adbc_driver_manager.ProgrammingError,
+            match="write-only",
+        ) as excinfo:
+            db.get_option("adbc.bigquery.sql.auth.refresh_token")
+        assert excinfo.value.status_code == adbc_driver_manager.AdbcStatusCode.NOT_FOUND
 
         project_id = db.get_option("adbc.bigquery.sql.project_id")
         assert project_id == "dummyproject"

@@ -68,6 +68,7 @@ class BigQueryQuirks(model.DriverQuirks):
             "xdbc_scope_schema",
             "xdbc_scope_table",
         ],
+        get_objects_tabletypes_filter=True,
     )
     setup = model.DriverSetup(
         database={

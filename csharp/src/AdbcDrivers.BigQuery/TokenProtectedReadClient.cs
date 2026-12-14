@@ -40,13 +40,24 @@ namespace AdbcDrivers.BigQuery
         readonly ProxyConfiguration? proxyConfiguration;
         readonly string? universeDomain;
         readonly string? userAgent;
+        readonly string? quotaProject;
+        readonly GrpcAdapter? grpcAdapterOverride;
 
-        public TokenProtectedReadClientManger(GoogleCredential credential, string? testEndpoint = null, ProxyConfiguration? proxyConfiguration = null, string? universeDomain = null, string? userAgent = null)
+        public TokenProtectedReadClientManger(
+            GoogleCredential credential,
+            string? testEndpoint = null,
+            ProxyConfiguration? proxyConfiguration = null,
+            string? universeDomain = null,
+            string? userAgent = null,
+            string? quotaProject = null,
+            GrpcAdapter? grpcAdapterOverride = null)
         {
             this.endpoint = testEndpoint;
             this.proxyConfiguration = proxyConfiguration;
             this.universeDomain = universeDomain;
             this.userAgent = userAgent;
+            this.quotaProject = string.IsNullOrEmpty(quotaProject) ? null : quotaProject;
+            this.grpcAdapterOverride = grpcAdapterOverride;
             UpdateCredential(credential);
 
             if (bigQueryReadClient == null)
@@ -76,7 +87,7 @@ namespace AdbcDrivers.BigQuery
                 };
             }
 
-            GrpcAdapter? grpcAdapter = ProxyManager.CreateGrpcAdapter(proxyConfiguration);
+            GrpcAdapter? grpcAdapter = grpcAdapterOverride ?? ProxyManager.CreateGrpcAdapter(proxyConfiguration);
             if (grpcAdapter != null)
             {
                 readClientBuilder.GrpcAdapter = grpcAdapter;
@@ -89,7 +100,9 @@ namespace AdbcDrivers.BigQuery
             }
             else
             {
-                readClientBuilder.Credential = credential;
+                readClientBuilder.Credential = quotaProject != null
+                    ? credential.CreateWithQuotaProject(quotaProject)
+                    : credential;
 
                 if (universeDomain != null)
                 {
