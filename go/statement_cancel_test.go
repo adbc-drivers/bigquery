@@ -173,20 +173,21 @@ func TestStatementCancelDoesNotCancelTerminalJob(t *testing.T) {
 	st.endExecution(execution)
 }
 
-func TestStreamRecordBatchesReportsCancellation(t *testing.T) {
+func TestStreamingReaderReportsCancellation(t *testing.T) {
 	schema := arrow.NewSchema(nil, nil)
 	source, err := array.NewRecordReader(schema, nil)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	result := &reader{refCount: 1, cancelFn: func() {}, schema: schema}
-	ch := make(chan arrow.RecordBatch)
 
-	streamRecordBatches(ctx, source, result, ch)
+	rdr, err := newStreamingReader(ctx, nil, schema, 1, func(ctx context.Context, ch chan<- arrow.RecordBatch) error {
+		return pumpRecordBatches(ctx, source, ch)
+	})
+	require.NoError(t, err)
+	defer rdr.Release()
 
-	_, open := <-ch
-	require.False(t, open)
-	requireStatus(t, result.Err(), adbc.StatusCancelled)
+	require.False(t, rdr.Next())
+	requireStatus(t, rdr.Err(), adbc.StatusCancelled)
 }
 
 func TestExecutionBoundReaderFinishesAtEOF(t *testing.T) {

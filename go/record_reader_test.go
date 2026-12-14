@@ -23,10 +23,12 @@
 package bigquery
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -35,10 +37,12 @@ import (
 	"time"
 
 	"cloud.google.com/go/bigquery"
+	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/flight"
+	"github.com/apache/arrow-go/v18/arrow/ipc"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -757,4 +761,98 @@ func TestParameterizedRecordReaderSchemaValidation(t *testing.T) {
 	require.False(t, rdr.Next())
 	requireStatus(t, rdr.Err(), adbc.StatusInternal)
 	rdr.Release()
+}
+
+type fakeReadRowsStream struct {
+	onRecv func(step int) (*storagepb.ReadRowsResponse, error)
+	step   int
+}
+
+func (s *fakeReadRowsStream) Recv() (*storagepb.ReadRowsResponse, error) {
+	s.step++
+	return s.onRecv(s.step)
+}
+
+func TestReadRowsArrowIteratorEarlyReleaseWithFullBuffer(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(t, 0)
+
+	// Serialize one valid Arrow IPC schema and batch for ReadRows responses.
+	schemaBytes := flight.SerializeSchema(int64TestSchema, alloc)
+	schemaBytes = schemaBytes[:len(schemaBytes)-8]
+	rec, _, err := array.RecordFromJSON(alloc, int64TestSchema, strings.NewReader(`[{"v": 1}]`))
+	require.NoError(t, err)
+	var buf bytes.Buffer
+	w := ipc.NewWriter(&buf, ipc.WithSchema(int64TestSchema), ipc.WithAllocator(alloc))
+	require.NoError(t, w.Write(rec))
+	rec.Release()
+	require.NoError(t, w.Close())
+	batchBytes := buf.Bytes()[len(schemaBytes) : buf.Len()-8]
+
+	for _, tc := range []struct {
+		name      string
+		fourthErr error
+	}{
+		{name: "blocked_on_batch_send"},
+		{name: "blocked_on_error_send", fourthErr: errors.New("stream error")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			streamCtx, cancelFn := context.WithCancel(context.Background())
+			defer cancelFn()
+
+			ready := make(chan struct{})
+			stream := &fakeReadRowsStream{
+				onRecv: func(step int) (*storagepb.ReadRowsResponse, error) {
+					switch step {
+					case 1:
+						return &storagepb.ReadRowsResponse{
+							Schema: &storagepb.ReadRowsResponse_ArrowSchema{
+								ArrowSchema: &storagepb.ArrowSchema{SerializedSchema: slices.Clone(schemaBytes)},
+							},
+							Rows: &storagepb.ReadRowsResponse_ArrowRecordBatch{
+								ArrowRecordBatch: &storagepb.ArrowRecordBatch{SerializedRecordBatch: batchBytes},
+							},
+						}, nil
+					case 2, 3:
+						return &storagepb.ReadRowsResponse{
+							Rows: &storagepb.ReadRowsResponse_ArrowRecordBatch{
+								ArrowRecordBatch: &storagepb.ArrowRecordBatch{SerializedRecordBatch: batchBytes},
+							},
+						}, nil
+					case 4:
+						close(ready)
+						if tc.fourthErr != nil {
+							return nil, tc.fourthErr
+						}
+						return &storagepb.ReadRowsResponse{
+							Rows: &storagepb.ReadRowsResponse_ArrowRecordBatch{
+								ArrowRecordBatch: &storagepb.ArrowRecordBatch{SerializedRecordBatch: batchBytes},
+							},
+						}, nil
+					default:
+						return nil, io.EOF
+					}
+				},
+			}
+
+			it, err := newReadRowsArrowIteratorFromStream(streamCtx, stream, "stream", nil)
+			require.NoError(t, err)
+			ipcRdr, schema, err := ipcReaderFromArrowIterator(it, nil, "job", alloc)
+			require.NoError(t, err)
+			rdr, err := newStreamingReader(streamCtx, cancelFn, schema, 1, func(ctx context.Context, ch chan<- arrow.RecordBatch) error {
+				return pumpRecordBatches(ctx, ipcRdr, ch)
+			})
+			require.NoError(t, err)
+
+			// Wait until ch (cap 1) and batchCh (cap 1) are full and ReadRows enters send #4.
+			<-ready
+			rdr.Release()
+
+			select {
+			case <-it.done:
+			case <-time.After(5 * time.Second):
+				t.Fatal("readRowsArrowIterator goroutine leaked after early Release with full buffer")
+			}
+		})
+	}
 }

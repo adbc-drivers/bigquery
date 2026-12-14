@@ -87,22 +87,6 @@ func getQueryParameter(values arrow.RecordBatch, row int, parameterMode string) 
 
 const maxQueryResultBufferSize = 1 << 20
 
-func validatePositiveIntOption(key string, value int64, maxVal int) (int, error) {
-	if value < 1 {
-		return 0, adbc.Error{
-			Code: adbc.StatusInvalidArgument,
-			Msg:  fmt.Sprintf("[bq] invalid value for %s: %d (must be >= 1)", key, value),
-		}
-	}
-	if value > int64(maxVal) {
-		return 0, adbc.Error{
-			Code: adbc.StatusInvalidArgument,
-			Msg:  fmt.Sprintf("[bq] invalid value for %s: %d (must be <= %d)", key, value, maxVal),
-		}
-	}
-	return int(value), nil
-}
-
 // pumpRecordBatches streams all batches from source into ch until source is
 // exhausted, fails, or ctx is cancelled. It always releases source.
 func pumpRecordBatches(ctx context.Context, source array.RecordReader, ch chan<- arrow.RecordBatch) error {

@@ -316,12 +316,6 @@ func runPlainQuery(ctx context.Context, logger *slog.Logger, client *bigquery.Cl
 	return result, totalRows, nil
 }
 
-// streamRecordBatches reads a RecordReader into a channel; it terminates if the supplied context is cancelled.
-func streamRecordBatches(ctx context.Context, source array.RecordReader, result *reader, ch chan arrow.RecordBatch) {
-	defer close(ch)
-	result.setError(pumpRecordBatches(ctx, source, ch))
-}
-
 type inlineArrowIterator struct {
 	bqSchema    bigquery.Schema
 	arrowSchema []byte
@@ -442,10 +436,16 @@ func (it *dryRunArrowIterator) SerializedArrowSchema() []byte {
 	return it.arrowSchema
 }
 
+type readRowsStream interface {
+	Recv() (*storagepb.ReadRowsResponse, error)
+}
+
 type readRowsArrowIterator struct {
-	rows        storagepb.BigQueryRead_ReadRowsClient
+	ctx         context.Context
+	rows        readRowsStream
 	schema      bigquery.Schema
 	batchCh     chan batchOrError
+	done        chan struct{}
 	arrowSchema []byte
 }
 
@@ -484,10 +484,16 @@ func newReadRowsArrowIterator(ctx context.Context, client *bigquery.Client, job 
 		return nil, err
 	}
 
+	return newReadRowsArrowIteratorFromStream(ctx, rows, readStream, schema)
+}
+
+func newReadRowsArrowIteratorFromStream(ctx context.Context, rows readRowsStream, readStream string, schema bigquery.Schema) (*readRowsArrowIterator, error) {
 	// XXX: at some point maybe we ditch the BigQuery interfaces and do this all ourselves...
 	schemaCh := make(chan []byte, 1)
 	batchCh := make(chan batchOrError, 1)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		defer close(schemaCh)
 		defer close(batchCh)
 
@@ -498,21 +504,32 @@ func newReadRowsArrowIterator(ctx context.Context, client *bigquery.Client, job 
 			if err == io.EOF {
 				return
 			} else if err != nil {
-				batchCh <- batchOrError{nil, err}
+				select {
+				case batchCh <- batchOrError{nil, err}:
+				case <-ctx.Done():
+				}
 				return
 			}
 
 			if schema == nil {
 				// This should be in the first message
-				schema = resp.GetArrowSchema().SerializedSchema
-				schemaCh <- resp.GetArrowSchema().SerializedSchema
+				schema = resp.GetArrowSchema().GetSerializedSchema()
+				select {
+				case schemaCh <- schema:
+				case <-ctx.Done():
+					return
+				}
 			}
 
-			batchCh <- batchOrError{&bigquery.ArrowRecordBatch{
-				Data:        resp.GetArrowRecordBatch().SerializedRecordBatch,
+			select {
+			case batchCh <- batchOrError{&bigquery.ArrowRecordBatch{
+				Data:        resp.GetArrowRecordBatch().GetSerializedRecordBatch(),
 				Schema:      schema,
 				PartitionID: readStream,
-			}, nil}
+			}, nil}:
+			case <-ctx.Done():
+				return
+			}
 		}
 	}()
 
@@ -521,13 +538,18 @@ func newReadRowsArrowIterator(ctx context.Context, client *bigquery.Client, job 
 		if result, ok := <-batchCh; ok && result.err != nil {
 			return nil, fmt.Errorf("failed to receive schema from ReadRows: %w", result.err)
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("failed to receive schema from ReadRows: %w", err)
+		}
 		return nil, fmt.Errorf("failed to receive schema from ReadRows: %w", io.EOF)
 	}
 
 	return &readRowsArrowIterator{
+		ctx:         ctx,
 		rows:        rows,
 		schema:      schema,
 		batchCh:     batchCh,
+		done:        done,
 		arrowSchema: arrowSchema,
 	}, nil
 }
@@ -535,6 +557,9 @@ func newReadRowsArrowIterator(ctx context.Context, client *bigquery.Client, job 
 func (it *readRowsArrowIterator) Next() (*bigquery.ArrowRecordBatch, error) {
 	batchOrErr, ok := <-it.batchCh
 	if !ok {
+		if err := it.ctx.Err(); err != nil {
+			return nil, err
+		}
 		return nil, iterator.Done
 	}
 	if batchOrErr.err != nil {

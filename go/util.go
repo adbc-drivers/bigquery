@@ -375,3 +375,19 @@ func parseBoolOption(key string, value string, dst *bool) error {
 	}
 	return nil
 }
+
+func validatePositiveIntOption(key string, value int64, maxVal int) (int, error) {
+	if value < 1 {
+		return 0, adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  fmt.Sprintf("[bq] invalid value for %s: %d (must be >= 1)", key, value),
+		}
+	}
+	if value > int64(maxVal) {
+		return 0, adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  fmt.Sprintf("[bq] invalid value for %s: %d (must be <= %d)", key, value, maxVal),
+		}
+	}
+	return int(value), nil
+}
