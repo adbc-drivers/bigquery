@@ -544,7 +544,7 @@ func TestNewClientImpersonationForwardsBaseCredentials(t *testing.T) {
 		var adbcErr adbc.Error
 		require.ErrorAs(t, err, &adbcErr)
 		require.Equal(t, adbc.StatusInvalidArgument, adbcErr.Code)
-		require.Contains(t, adbcErr.Msg, "failed to create impersonated token source")
+		require.Contains(t, adbcErr.Msg, "Could not create impersonated token source")
 		require.Nil(t, c.client)
 	})
 

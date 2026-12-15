@@ -244,9 +244,9 @@ func (failingArrowIterator) SerializedArrowSchema() []byte {
 
 func TestIpcReaderFromArrowIteratorPropagatesReaderError(t *testing.T) {
 	rdr, schema, err := ipcReaderFromArrowIterator(failingArrowIterator{}, nil, "job", memory.NewCheckedAllocator(memory.DefaultAllocator))
-	require.Error(t, err)
-	_, ok := errors.AsType[adbc.Error](err)
-	require.True(t, ok)
+	require.ErrorContains(t, err, "stream failed")
+	var adbcErr adbc.Error
+	require.ErrorAs(t, err, &adbcErr)
 	require.Nil(t, rdr)
 	require.Nil(t, schema)
 }

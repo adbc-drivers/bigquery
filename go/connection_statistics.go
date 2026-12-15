@@ -319,7 +319,7 @@ func (c *connectionImpl) getTableStatisticsBatch(ctx context.Context, project, d
 	if err != nil {
 		// TABLE_STORAGE may not be available in all regions/configurations
 		// (requires specific BigQuery editions or project settings)
-		c.Logger.Debug("TABLE_STORAGE query failed, skipping physical storage stats", "error", err)
+		c.Logger.Debug("TABLE_STORAGE query failed, skipping physical storage stats", "error", redactURLs(err))
 		storageIt = nil
 	}
 
