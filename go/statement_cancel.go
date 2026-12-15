@@ -137,10 +137,11 @@ func (st *statement) beginExecution(ctx context.Context) (context.Context, *stat
 	st.cancelMu.Lock()
 	previous := st.execution
 	st.execution = op
-	st.cancelMu.Unlock()
 	if previous != nil {
 		previous.cancel()
+		st.activeJob = nil
 	}
+	st.cancelMu.Unlock()
 	return ctx, op
 }
 
@@ -153,7 +154,7 @@ func (st *statement) endExecution(op *statementExecution) {
 	st.cancelMu.Unlock()
 }
 
-func (st *statement) beginJob(client *bigquery.Client, config *bigquery.JobIDConfig) *jobCancellation {
+func (st *statement) beginJob(ctx context.Context, client *bigquery.Client, config *bigquery.JobIDConfig) (*jobCancellation, error) {
 	if config.JobID == "" {
 		config.JobID = uuid.NewV7().String()
 	} else if config.AddJobIDSuffix {
@@ -174,10 +175,14 @@ func (st *statement) beginJob(client *bigquery.Client, config *bigquery.JobIDCon
 		return client.JobFromProject(ctx, projectID, jobID, location)
 	})
 	st.cancelMu.Lock()
+	if ctx.Err() != nil {
+		st.cancelMu.Unlock()
+		return nil, checkContext(ctx, nil)
+	}
 	driverbase.DebugAssert(st.activeJob == nil, "another BigQuery job is already active")
 	st.activeJob = job
 	st.cancelMu.Unlock()
-	return job
+	return job, nil
 }
 
 // finishJob clears the active job and asynchronously cancels it if execution
@@ -197,7 +202,7 @@ func (st *statement) finishJob(ctx context.Context, logger *slog.Logger, job *jo
 		cancelCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), jobCancelTimeout)
 		defer cancel()
 		if err := job.cancel(cancelCtx); err != nil {
-			logger.WarnContext(cancelCtx, "failed to cancel job, so it may keep running and billing until it finishes", "id", job.id, "error", err)
+			logger.WarnContext(cancelCtx, "failed to cancel job, so it may keep running and billing until it finishes", "id", job.id, "error", redactURLs(err))
 			return
 		}
 		logger.DebugContext(cancelCtx, "cancelled job", "id", job.id)
@@ -210,13 +215,13 @@ func (st *statement) Cancel(ctx context.Context) error {
 	st.cancelMu.Lock()
 	op := st.execution
 	job := st.activeJob
+	if op != nil {
+		op.cancel()
+	}
 	st.cancelMu.Unlock()
 
 	if op == nil && job == nil {
 		return adbc.Error{Code: adbc.StatusInvalidState, Msg: "[bq] no active query to cancel"}
-	}
-	if op != nil {
-		op.cancel()
 	}
 	if job == nil {
 		return nil
@@ -227,7 +232,7 @@ func (st *statement) Cancel(ctx context.Context) error {
 	if err := job.cancel(cancelCtx); err != nil {
 		return adbc.Error{
 			Code: adbc.StatusUnknown,
-			Msg:  fmt.Sprintf("[bq] failed to cancel BigQuery job %s: %s", job.id, err),
+			Msg:  fmt.Sprintf("[bq] failed to cancel BigQuery job %s: %s", job.id, redactURLs(err)),
 		}
 	}
 	return nil

@@ -43,7 +43,7 @@ class TestIngest(adbc_drivers_validation.tests.ingest.TestIngest):
 
     @utils.retry_rate_limit
     def test_append(self, driver, conn, query) -> None:
-        super().test_create(driver, conn, query)
+        super().test_append(driver, conn, query)
 
     @utils.retry_rate_limit
     def test_append_fail(self, driver, conn, query) -> None:

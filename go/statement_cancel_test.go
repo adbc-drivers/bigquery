@@ -15,6 +15,7 @@
 package bigquery
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -23,6 +24,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"testing"
@@ -30,6 +32,7 @@ import (
 
 	cloudbigquery "cloud.google.com/go/bigquery"
 	"github.com/adbc-drivers/driverbase-go/driverbase"
+	"github.com/adbc-drivers/driverbase-go/testutil"
 	"github.com/apache/arrow-adbc/go/adbc"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -156,6 +159,81 @@ func TestStatementCancelReturnsUnknownWhenJobCancelFails(t *testing.T) {
 	st.endExecution(execution)
 }
 
+type syncLogBuffer struct {
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	logged chan struct{}
+	once   sync.Once
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	n, err := b.buf.Write(p)
+	b.mu.Unlock()
+	b.once.Do(func() { close(b.logged) })
+	return n, err
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestStatementCancelAndFinishJobSanitizeURLErrors(t *testing.T) {
+	const (
+		userVal  = "cancel-user-sentinel"
+		passVal  = "cancel-pass-sentinel"
+		queryVal = "cancel-query-sentinel"
+		fragVal  = "cancel-frag-sentinel"
+		cleanURL = "https://bigquery.googleapis.com/bigquery/v2/projects/p/jobs/test-job/cancel"
+		rawURL   = "https://" + userVal + ":" + passVal + "@bigquery.googleapis.com/bigquery/v2/projects/p/jobs/test-job/cancel?key=" + queryVal + "#" + fragVal
+	)
+	forbidden := []string{userVal, passVal, queryVal, fragVal}
+
+	t.Run("Cancel", func(t *testing.T) {
+		origErr := &url.Error{Op: "Post", URL: rawURL, Err: errors.New("connection refused")}
+		canceler := newRecordingJobCanceler(origErr)
+		st := &statement{}
+		_, execution := st.beginExecution(context.Background())
+		defer st.endExecution(execution)
+		st.activeJob = testJobCancellation(canceler)
+
+		err := st.Cancel(context.Background())
+		requireStatus(t, err, adbc.StatusUnknown)
+		require.Contains(t, err.Error(), cleanURL)
+		for _, s := range forbidden {
+			require.NotContains(t, err.Error(), s)
+		}
+		require.Equal(t, rawURL, origErr.URL)
+	})
+
+	t.Run("finishJob", func(t *testing.T) {
+		origErr := &url.Error{Op: "Post", URL: rawURL, Err: errors.New("connection refused")}
+		canceler := newRecordingJobCanceler(origErr)
+		job := testJobCancellation(canceler)
+		logBuf := &syncLogBuffer{logged: make(chan struct{})}
+		logger := slog.New(slog.NewTextHandler(logBuf, &slog.HandlerOptions{
+			Level: slog.LevelWarn,
+		}))
+
+		(&statement{activeJob: job}).finishJob(context.Background(), logger, job)
+		select {
+		case <-logBuf.logged:
+		case <-time.After(5 * time.Second):
+			t.Fatal("finishJob did not log cancellation warning")
+		}
+
+		logs := logBuf.String()
+		require.Contains(t, logs, "failed to cancel job")
+		require.Contains(t, logs, cleanURL)
+		for _, s := range forbidden {
+			require.NotContains(t, logs, s)
+		}
+		require.Equal(t, rawURL, origErr.URL)
+	})
+}
+
 func TestStatementCancelDoesNotCancelTerminalJob(t *testing.T) {
 	canceler := newRecordingJobCanceler(nil)
 	job := testJobCancellation(canceler)
@@ -172,20 +250,21 @@ func TestStatementCancelDoesNotCancelTerminalJob(t *testing.T) {
 	st.endExecution(execution)
 }
 
-func TestStreamRecordBatchesReportsCancellation(t *testing.T) {
+func TestStreamingReaderReportsCancellation(t *testing.T) {
 	schema := arrow.NewSchema(nil, nil)
 	source, err := array.NewRecordReader(schema, nil)
 	require.NoError(t, err)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	result := &reader{refCount: 1, cancelFn: func() {}, schema: schema}
-	ch := make(chan arrow.RecordBatch)
 
-	streamRecordBatches(ctx, source, result, ch)
+	rdr, err := newStreamingReader(ctx, nil, schema, 1, func(ctx context.Context, ch chan<- arrow.RecordBatch) error {
+		return pumpRecordBatches(ctx, source, ch)
+	})
+	require.NoError(t, err)
+	defer rdr.Release()
 
-	_, open := <-ch
-	require.False(t, open)
-	requireStatus(t, result.Err(), adbc.StatusCancelled)
+	require.False(t, rdr.Next())
+	requireStatus(t, rdr.Err(), adbc.StatusCancelled)
 }
 
 func TestExecutionBoundReaderFinishesAtEOF(t *testing.T) {
@@ -347,7 +426,7 @@ func TestRunQueryUsesFreshGeneratedJobID(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { require.NoError(t, client.Close()) }()
 
-	st := &statement{cnxn: &connectionImpl{client: client, ConnectionImplBase: connectionBaseForCancellationTest()}}
+	st := &statement{}
 	query := client.Query("UPDATE test SET value = 1")
 	configured := query.JobIDConfig
 	ids := make([]string, 2)
@@ -357,6 +436,38 @@ func TestRunQueryUsesFreshGeneratedJobID(t *testing.T) {
 		require.Equal(t, configured, query.JobIDConfig)
 	}
 	require.NotEqual(t, ids[0], ids[1])
+}
+
+func TestBeginExecutionAndCancelJobLifecycle(t *testing.T) {
+	srv := newAcceptedJobServer(t)
+	defer srv.close()
+	client, err := srv.client()
+	require.NoError(t, err)
+	defer testutil.CheckedClose(t, client)
+
+	st := &statement{}
+	ctx1, op1 := st.beginExecution(context.Background())
+	defer st.endExecution(op1)
+	job1, err := st.beginJob(ctx1, client, &cloudbigquery.JobIDConfig{})
+	require.NoError(t, err)
+
+	ctx2, op2 := st.beginExecution(context.Background())
+	defer st.endExecution(op2)
+	require.ErrorIs(t, ctx1.Err(), context.Canceled)
+
+	job2, err := st.beginJob(ctx2, client, &cloudbigquery.JobIDConfig{})
+	require.NoError(t, err)
+	_, err = st.beginJob(ctx1, client, &cloudbigquery.JobIDConfig{})
+	requireStatus(t, err, adbc.StatusCancelled)
+	require.Same(t, job2, st.activeJob)
+
+	job1.markFinished()
+	st.finishJob(ctx1, quietLogger(), job1)
+	job2.markFinished()
+	st.finishJob(ctx2, quietLogger(), job2)
+	require.NoError(t, st.Cancel(context.Background()))
+	_, err = st.beginJob(ctx2, client, &cloudbigquery.JobIDConfig{})
+	requireStatus(t, err, adbc.StatusCancelled)
 }
 
 func connectionBaseForCancellationTest() driverbase.ConnectionImplBase {
