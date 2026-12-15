@@ -761,6 +761,10 @@ func TestGetOptionWriteOnlyAuthOptions(t *testing.T) {
 			legacy:    "adbc.bigquery.sql.auth.refresh_token",
 			value:     "test-refresh-token-value",
 		},
+		{
+			canonical: OptionAuthAccessToken,
+			value:     "test-access-token-value",
+		},
 	}
 
 	for _, target := range []struct {
@@ -783,9 +787,17 @@ func TestGetOptionWriteOnlyAuthOptions(t *testing.T) {
 				requireStatus(t, err, adbc.StatusNotFound)
 
 				// Setting via canonical or legacy key still returns StatusNotFound on read.
-				for _, setKey := range []string{tc.canonical, tc.legacy} {
+				setKeys := []string{tc.canonical}
+				if tc.legacy != "" {
+					setKeys = append(setKeys, tc.legacy)
+				}
+				for _, setKey := range setKeys {
 					require.NoError(t, target.opts.SetOption(ctx, setKey, tc.value))
-					for _, getKey := range []string{tc.canonical, tc.legacy} {
+					getKeys := []string{tc.canonical}
+					if tc.legacy != "" {
+						getKeys = append(getKeys, tc.legacy)
+					}
+					for _, getKey := range getKeys {
 						_, err := target.opts.GetOption(ctx, getKey)
 						requireStatus(t, err, adbc.StatusNotFound)
 						require.Contains(t, err.Error(), "write-only")
@@ -827,6 +839,7 @@ func TestStatementGetOptionDelegatesWriteOnlyAuthOptions(t *testing.T) {
 		OptionAuthCredentials,
 		OptionAuthClientSecret,
 		OptionAuthRefreshToken,
+		OptionAuthAccessToken,
 		"adbc.bigquery.sql.auth_credentials",
 		"adbc.bigquery.sql.auth.client_secret",
 		"adbc.bigquery.sql.auth.refresh_token",
