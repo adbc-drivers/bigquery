@@ -94,6 +94,9 @@ const (
 	OptionQueryCreateSession           = "bigquery.query.create_session"
 	OptionQueryJobTimeout              = "bigquery.query.job_timeout"
 
+	OptionQueryPartitionsMaxStreams          = "bigquery.query.partitions.max_streams"
+	OptionQueryPartitionsTargetRowsPerStream = "bigquery.query.partitions.target_rows_per_stream"
+
 	OptionQueryJobCreationMode = "bigquery.query.job_creation_mode"
 	JobCreationModeRequired    = "required"
 	JobCreationModeOptional    = "optional"

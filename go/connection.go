@@ -100,7 +100,8 @@ type connectionImpl struct {
 	// once; see tableMetadataConcurrency.
 	tableMetadataLimit *semaphore.Weighted
 
-	client *bigquery.Client
+	client             *bigquery.Client
+	storageAuthOptions []option.ClientOption
 }
 
 func (c *connectionImpl) GetCatalogs(ctx context.Context, catalogFilter *string) ([]string, error) {
@@ -409,7 +410,14 @@ func (c *connectionImpl) GetCurrentDbSchema(ctx context.Context) (string, error)
 
 // SetCurrentCatalog implements driverbase.CurrentNamespacer.
 func (c *connectionImpl) SetCurrentCatalog(ctx context.Context, value string) error {
-	// TODO: is this really possible? we may have to recreate client
+	if value == "" || strings.TrimSpace(value) != value || value == bigquery.DetectProjectID {
+		return adbc.Error{
+			Code: adbc.StatusInvalidArgument,
+			Msg:  fmt.Sprintf("[bq] invalid catalog name %q", value),
+		}
+	}
+	// Update the default data catalog without recreating c.client so the
+	// connection preserves its original job/billing project and active handles.
 	c.catalog = value
 	return nil
 }
@@ -670,6 +678,14 @@ func (c *connectionImpl) GetTableSchema(ctx context.Context, catalog *string, db
 	return c.getTableSchemaWithFilter(ctx, catalog, dbSchema, tableName, nil)
 }
 
+func (c *connectionImpl) ReadPartition(ctx context.Context, descriptor []byte) (array.RecordReader, error) {
+	streamName, err := decodePartitionDescriptor(descriptor)
+	if err != nil {
+		return nil, err
+	}
+	return readPartitionRecordReader(ctx, c.client, streamName, c.Alloc, c.resultRecordBufferSize)
+}
+
 // NewStatement initializes a new statement object tied to this connection
 func (c *connectionImpl) NewStatement(ctx context.Context) (adbc.StatementWithContext, error) {
 	return &statement{
@@ -699,14 +715,13 @@ func (c *connectionImpl) GetOption(ctx context.Context, key string) (string, err
 		return c.authType, nil
 	case OptionAuthCredentialsType:
 		return string(c.credentialsType), nil
-	case OptionAuthCredentials:
-		return c.credentials, nil
+	case OptionAuthCredentials, OptionAuthClientSecret, OptionAuthRefreshToken:
+		return "", adbc.Error{
+			Code: adbc.StatusNotFound,
+			Msg:  fmt.Sprintf("[bq] option '%s' is write-only", key),
+		}
 	case OptionAuthClientID:
 		return c.clientID, nil
-	case OptionAuthClientSecret:
-		return c.clientSecret, nil
-	case OptionAuthRefreshToken:
-		return c.refreshToken, nil
 	case OptionAuthQuotaProject:
 		return c.quotaProject, nil
 	case OptionProjectID:
@@ -870,31 +885,73 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 	// First, establish base authentication
 	switch c.authType {
 	case OptionValueAuthTypeJSONCredentialFile:
-		credType := c.credentialsType
-		if credType == "" {
-			// Auto-detect credential type from the JSON file
-			detected, err := detectCredentialTypeFromFile(c.credentials)
-			if err != nil {
-				return adbc.Error{
-					Code: adbc.StatusInvalidArgument,
-					Msg:  fmt.Sprintf("[bq] failed to detect credential type from file %q: %s", c.credentials, err.Error()),
-				}
+		if strings.TrimSpace(c.credentials) == "" {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthCredentials),
 			}
+		}
+		if strings.HasPrefix(strings.TrimSpace(c.credentials), "{") {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  "[bq] credential file path appears to be inline JSON; use json_credential_string auth type",
+			}
+		}
+		if strings.ContainsAny(c.credentials, "\r\n") {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  "[bq] credential file path must be a single-line file path",
+			}
+		}
+		data, err := readCredentialFile(c.credentials)
+		if err != nil {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] failed to read credential file: %s", err.Error()),
+			}
+		}
+		detected, err := detectCredentialTypeFromJSON(data)
+		if err != nil {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] failed to detect credential type from file %q: %s", c.credentials, err.Error()),
+			}
+		}
+		credType := c.credentialsType
+		if credType != "" && detected != credType {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] credential file %q has type %q, expected %q", c.credentials, detected, credType),
+			}
+		}
+		if credType == "" {
 			credType = detected
 		}
 		c.credentialsType = credType
 		c.Logger.Debug("Using JSON credential file", "file", c.credentials, "credentialType", string(credType))
-		authOptions = append(authOptions, option.WithAuthCredentialsFile(credType, c.credentials))
+		authOptions = append(authOptions, option.WithAuthCredentialsJSON(credType, data))
 	case OptionValueAuthTypeJSONCredentialString:
-		credType := c.credentialsType
-		if credType == "" {
-			detected, err := detectCredentialTypeFromJSON([]byte(c.credentials))
-			if err != nil {
-				return adbc.Error{
-					Code: adbc.StatusInvalidArgument,
-					Msg:  fmt.Sprintf("[bq] failed to detect credential type from JSON: %s", err.Error()),
-				}
+		if strings.TrimSpace(c.credentials) == "" {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthCredentials),
 			}
+		}
+		detected, err := detectCredentialTypeFromJSON([]byte(c.credentials))
+		if err != nil {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] failed to detect credential type from JSON: %s", err.Error()),
+			}
+		}
+		credType := c.credentialsType
+		if credType != "" && detected != credType {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  fmt.Sprintf("[bq] credential JSON has type %q, expected %q", detected, credType),
+			}
+		}
+		if credType == "" {
 			credType = detected
 		}
 		c.credentialsType = credType
@@ -926,6 +983,12 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		// Use Application Default Credentials (default behavior)
 		// No additional options needed - ADC is used by default
 	case OptionValueAuthTypeAnonymous:
+		if c.hasImpersonationOptions() {
+			return adbc.Error{
+				Code: adbc.StatusInvalidArgument,
+				Msg:  "[bq] service account impersonation cannot be used with anonymous authentication",
+			}
+		}
 		c.Logger.Debug("Using anonymous authentication")
 		authOptions = append(authOptions, option.WithoutAuthentication())
 	default:
@@ -933,11 +996,6 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 			Code: adbc.StatusInvalidArgument,
 			Msg:  fmt.Sprintf("[bq] unknown auth type: %s", c.authType),
 		}
-	}
-
-	// Set quota project id if configured
-	if c.quotaProject != "" {
-		authOptions = append(authOptions, option.WithQuotaProject(c.quotaProject))
 	}
 
 	// Then, apply impersonation if configured (as a credential transformation layer)
@@ -961,7 +1019,8 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 			Scopes:          c.impersonateScopes,
 			Lifetime:        lifetime,
 		}
-		tokenSource, err := impersonate.CredentialsTokenSource(ctx, impCfg)
+		impOpts := c.impersonationAuthOptions(authOptions)
+		tokenSource, err := impersonate.CredentialsTokenSource(ctx, impCfg, impOpts...)
 		if err != nil {
 			return errToAdbcErr(adbc.StatusInvalidArgument, err, "create impersonated token source")
 		}
@@ -969,8 +1028,13 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 		authOptions = []option.ClientOption{option.WithTokenSource(tokenSource)}
 	}
 
+	// Set quota project id after impersonation so it applies to BigQuery and Storage clients alike
+	if c.quotaProject != "" {
+		authOptions = append(authOptions, option.WithQuotaProject(c.quotaProject))
+	}
+
 	// Add custom endpoint if specified for BigQuery API client
-	bigQueryAuthOptions := authOptions
+	bigQueryAuthOptions := slices.Clone(authOptions)
 	if c.endpoint != "" {
 		bigQueryAuthOptions = append(bigQueryAuthOptions, option.WithEndpoint(c.endpoint))
 	}
@@ -988,7 +1052,7 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 	}
 
 	// Use original authOptions without custom endpoint for Storage Read API
-	storageAuthOptions := authOptions
+	storageAuthOptions := slices.Clone(authOptions)
 	storageAuthOptions = append(storageAuthOptions, option.WithUserAgent(driverUserAgent))
 	if c.storageEndpoint != "" {
 		storageAuthOptions = append(storageAuthOptions, option.WithEndpoint(c.storageEndpoint))
@@ -997,11 +1061,26 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 	}
 	err = client.EnableStorageReadClient(ctx, storageAuthOptions...)
 	if err != nil {
+		_ = client.Close()
 		return errToAdbcErr(adbc.StatusIO, err, "enable storage read client")
 	}
 
 	c.client = client
+	c.storageAuthOptions = storageAuthOptions
+	c.catalog = client.Project()
 	return nil
+}
+
+func (c *connectionImpl) getStorageAuthOptions() []option.ClientOption {
+	return slices.Clone(c.storageAuthOptions)
+}
+
+func (c *connectionImpl) impersonationAuthOptions(baseOpts []option.ClientOption) []option.ClientOption {
+	impOpts := slices.Clone(baseOpts)
+	if c.quotaProject != "" {
+		impOpts = append(impOpts, option.WithQuotaProject(c.quotaProject))
+	}
+	return impOpts
 }
 
 func (c *connectionImpl) hasImpersonationOptions() bool {
@@ -1457,12 +1536,20 @@ func (c *connectionImpl) getAccessToken() (*bigQueryTokenResponse, error) {
 	return &tokenResponse, nil
 }
 
-func detectCredentialTypeFromFile(filename string) (option.CredentialsType, error) {
+func readCredentialFile(filename string) ([]byte, error) {
 	data, err := os.ReadFile(filename)
 	if err != nil {
-		return "", fmt.Errorf("read credential file: %w", err)
+		if pathErr, ok := errors.AsType[*os.PathError](err); ok {
+			return nil, pathErr.Err
+		}
+		return nil, err
 	}
-	return detectCredentialTypeFromJSON(data)
+	// google.golang.org/api treats an empty byte slice in WithAuthCredentialsJSON
+	// as unset and falls back to ADC, so reject empty or whitespace-only files here.
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, errors.New("credential file is empty")
+	}
+	return data, nil
 }
 
 func detectCredentialTypeFromJSON(data []byte) (option.CredentialsType, error) {

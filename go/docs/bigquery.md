@@ -139,6 +139,12 @@ If the query result set is too large or the query is not supported, the backend 
 
 A selection of query statistics and other metadata is supplied in the metadata of the Arrow schema of the result set.
 
+### Partitioned Results
+
+`ExecutePartitions` runs the query, then opens a multi-stream [Storage Read API](https://docs.cloud.google.com/bigquery/docs/reference/storage) session on the destination table. It returns one partition for each stream. A partition does not contain credentials, so any connection can read it with its own credentials.
+
+BigQuery can return fewer streams than the driver asks for. Also, dry runs and bound parameters are not supported. Also see `bigquery.query.partitions.max_streams` and `bigquery.query.partitions.target_rows_per_stream` in [](#query-options) below.
+
 ### Storage Write API Support
 
 :::{warning}
@@ -159,7 +165,7 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 `bigquery.auth.credentials`
 : **Type:** string. **Default:** (empty) **URI Parameter:** `AuthCredentials`
 
-  If using `json_credential_string` authentication, then this is the JSON blob containing the credentials. If using `json_credential_file`, then it is the path to the credentials file.
+  If using `json_credential_string` authentication, then this is the JSON blob containing the credentials. If using `json_credential_file`, then it is the path to the credentials file. This option is write-only and cannot be read back via `GetOption`.
 
 `bigquery.auth.credentials_type`
 : **Values:** `service_account`, `authorized_user`, `impersonated_service_account`, `external_account`. **Default:** (empty)
@@ -174,7 +180,7 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 `bigquery.auth.client_secret`
 : **Type:** string. **Default:** (empty) **URI Parameter:** `AuthClientSecret`
 
-  If using OAuth user authentication, this is the OAuth client secret.
+  If using OAuth user authentication, this is the OAuth client secret. This option is write-only and cannot be read back via `GetOption`.
 
 `bigquery.auth.quota_project`
 : **Type:** string. **Default:** (empty) **URI Parameter:** `QuotaProject`
@@ -184,7 +190,7 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 `bigquery.auth.refresh_token`
 : **Type:** string. **Default:** (empty) **URI Parameter:** `AuthRefreshToken`
 
-  If using OAuth user authentication, this is the OAuth refresh token.
+  If using OAuth user authentication, this is the OAuth refresh token. This option is write-only and cannot be read back via `GetOption`.
 
 `bigquery.dataset_id`
 : **Type:** string. **Default:** (empty) **URI Parameter:** `DatasetId`
@@ -294,18 +300,18 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
   Create a new session.
 
 `bigquery.query.default_dataset_id`
-: **Type:** string. **Default:** the current catalog of the connection
-
-  The dataset in which to locate unqualified table names.
-
-  This is more easily accessible through ADBC's current catalog option.
-
-`bigquery.query.default_project_id`
-: **Type:** string. **Default:** the current catalog of the connection
+: **Type:** string. **Default:** the current schema of the connection
 
   The dataset in which to locate unqualified table names.
 
   This is more easily accessible through ADBC's current schema option.
+
+`bigquery.query.default_project_id`
+: **Type:** string. **Default:** the current catalog of the connection
+
+  The project in which to locate unqualified table names.
+
+  This is more easily accessible through ADBC's current catalog option.
 
 `bigquery.query.destination_table`
 : **Type:** string. **Default:** create a temporary table
@@ -355,6 +361,16 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 : **Values:** `named`, `positional`. **Default:** `positional`
 
   Whether the query uses positional (`?`) or named (`@p`) parameters. A query cannot mix both kinds.
+
+`bigquery.query.partitions.max_streams`
+: **Type:** integer. **Default:** 4
+
+  The number of Storage Read API streams that `ExecutePartitions` asks for.
+
+`bigquery.query.partitions.target_rows_per_stream`
+: **Type:** integer. **Default:** 0 (always ask for `bigquery.query.partitions.max_streams` streams)
+
+  If positive, `ExecutePartitions` asks for about one stream for each this many rows of the result, up to `bigquery.query.partitions.max_streams` streams.
 
 `bigquery.query.prefetch_concurrency`
 : **Type:** integer. **Default:** 10

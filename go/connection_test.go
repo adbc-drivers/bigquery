@@ -15,10 +15,20 @@
 package bigquery
 
 import (
+	"bytes"
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
+	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -27,11 +37,16 @@ import (
 
 	"cloud.google.com/go/bigquery"
 	"github.com/adbc-drivers/driverbase-go/driverbase"
+	"github.com/adbc-drivers/driverbase-go/testutil"
 	"github.com/apache/arrow-adbc/go/adbc"
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/oauth2"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 	"google.golang.org/api/googleapi"
+	"google.golang.org/api/option"
+	htransport "google.golang.org/api/transport/http"
 )
 
 // fakeTableGetter stands in for tables.get: each call takes a second (of
@@ -274,4 +289,766 @@ func TestTableTypeMetadata(t *testing.T) {
 		require.Equal(t, tc.want, info.TableType)
 		require.Equal(t, tc.want, canonicalTableType(tc.want))
 	}
+}
+
+func makeTestServiceAccountJSON(t *testing.T) string {
+	t.Helper()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	require.NoError(t, err)
+	pkcs8, err := x509.MarshalPKCS8PrivateKey(key)
+	require.NoError(t, err)
+	pemBytes := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: pkcs8})
+
+	payload, err := json.Marshal(map[string]string{
+		"type":                        "service_account",
+		"project_id":                  "test-project",
+		"private_key_id":              "test-key-id",
+		"private_key":                 string(pemBytes),
+		"client_email":                "test-sa@test-project.iam.gserviceaccount.com",
+		"client_id":                   "1234567890",
+		"auth_uri":                    "https://accounts.google.com/o/oauth2/auth",
+		"token_uri":                   "https://oauth2.googleapis.com/token",
+		"auth_provider_x509_cert_url": "https://www.googleapis.com/oauth2/v1/certs",
+		"client_x509_cert_url":        "https://www.googleapis.com/robot/v1/metadata/x509/test-sa%40test-project.iam.gserviceaccount.com",
+	})
+	require.NoError(t, err)
+	return string(payload)
+}
+
+func newTestConnection(authType string) *connectionImpl {
+	return &connectionImpl{
+		Logger:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+		catalog:  "test-project",
+		authType: authType,
+	}
+}
+
+func TestNewClientRejectsEmptyJSONCredentialsEvenWithCredentialsType(t *testing.T) {
+	// Populate GOOGLE_APPLICATION_CREDENTIALS with a valid SA file to prove
+	// newClient fails closed rather than falling back to host ADC.
+	adcFile := filepath.Join(t.TempDir(), "adc-trap.json")
+	require.NoError(t, os.WriteFile(adcFile, []byte(makeTestServiceAccountJSON(t)), 0o600))
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcFile)
+
+	for _, authType := range []string{
+		OptionValueAuthTypeJSONCredentialFile,
+		OptionValueAuthTypeJSONCredentialString,
+	} {
+		for _, creds := range []string{"", "   \t\n"} {
+			t.Run(fmt.Sprintf("%s/len=%d", authType, len(creds)), func(t *testing.T) {
+				c := newTestConnection(authType)
+				c.credentialsType = option.ServiceAccount
+				c.credentials = creds
+
+				err := c.newClient(context.Background())
+				require.Error(t, err)
+				var adbcErr adbc.Error
+				require.ErrorAs(t, err, &adbcErr)
+				require.Equal(t, adbc.StatusInvalidArgument, adbcErr.Code)
+				require.Contains(t, adbcErr.Msg, "parameter is empty")
+				require.Nil(t, c.client)
+			})
+		}
+	}
+}
+
+func TestNewClientEnforcesExplicitCredentialsType(t *testing.T) {
+	externalAccountJSON := `{"type":"external_account","audience":"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":"https://sts.googleapis.com/v1/token","credential_source":{"file":"/tmp/token"}}`
+	credFile := filepath.Join(t.TempDir(), "external.json")
+	require.NoError(t, os.WriteFile(credFile, []byte(externalAccountJSON), 0o600))
+
+	for _, tc := range []struct {
+		name     string
+		authType string
+		creds    string
+	}{
+		{"json_string_mismatch", OptionValueAuthTypeJSONCredentialString, externalAccountJSON},
+		{"json_file_mismatch", OptionValueAuthTypeJSONCredentialFile, credFile},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTestConnection(tc.authType)
+			c.credentialsType = option.ServiceAccount
+			c.credentials = tc.creds
+
+			err := c.newClient(context.Background())
+			require.Error(t, err)
+			var adbcErr adbc.Error
+			require.ErrorAs(t, err, &adbcErr)
+			require.Equal(t, adbc.StatusInvalidArgument, adbcErr.Code)
+			require.Contains(t, adbcErr.Msg, `has type "external_account", expected "service_account"`)
+			require.Nil(t, c.client)
+		})
+	}
+}
+
+func TestSetCurrentCatalog(t *testing.T) {
+	ctx := context.Background()
+
+	c := &connectionImpl{
+		Logger:          quietLogger(),
+		authType:        OptionValueAuthTypeAnonymous,
+		catalog:         "project-A",
+		endpoint:        "http://127.0.0.1:1",
+		storageEndpoint: "127.0.0.1:1",
+	}
+	require.NoError(t, c.newClient(ctx))
+	defer testutil.CheckedCloseWithContext(t, c, ctx)
+	origClient := c.client
+
+	for _, invalid := range []string{"", "   ", "\t\n", " project-B", "project-B\n", bigquery.DetectProjectID} {
+		requireStatus(t, c.SetCurrentCatalog(ctx, invalid), adbc.StatusInvalidArgument)
+		got, err := c.GetCurrentCatalog(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "project-A", got)
+	}
+
+	require.NoError(t, c.SetCurrentCatalog(ctx, "project-B"))
+	require.Same(t, origClient, c.client)
+	require.Equal(t, "project-A", c.client.Project())
+
+	got, err := c.GetCurrentCatalog(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "project-B", got)
+
+	stmt, err := c.NewStatement(ctx)
+	require.NoError(t, err)
+	defer testutil.CheckedCloseWithContext(t, stmt, ctx)
+	defaultProject, err := stmt.(adbc.GetSetOptionsWithContext).GetOption(ctx, OptionQueryDefaultProjectID)
+	require.NoError(t, err)
+	require.Equal(t, "project-B", defaultProject)
+}
+
+func TestNewClient_ResolvesDetectProjectID(t *testing.T) {
+	ctx := context.Background()
+	t.Setenv("GOOGLE_CLOUD_PROJECT", "detected-project")
+
+	c := &connectionImpl{
+		Logger:          quietLogger(),
+		authType:        OptionValueAuthTypeAnonymous,
+		catalog:         bigquery.DetectProjectID,
+		endpoint:        "http://127.0.0.1:1",
+		storageEndpoint: "127.0.0.1:1",
+	}
+	require.NoError(t, c.newClient(ctx))
+	defer testutil.CheckedCloseWithContext(t, c, ctx)
+
+	gotCatalog, err := c.GetCurrentCatalog(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "detected-project", gotCatalog)
+	require.Equal(t, "detected-project", c.client.Project())
+
+	stmt, err := c.NewStatement(ctx)
+	require.NoError(t, err)
+	defer testutil.CheckedCloseWithContext(t, stmt, ctx)
+	defaultProject, err := stmt.(adbc.GetSetOptionsWithContext).GetOption(ctx, OptionQueryDefaultProjectID)
+	require.NoError(t, err)
+	require.Equal(t, "detected-project", defaultProject)
+}
+
+func TestResolveIngestTable(t *testing.T) {
+	client, err := bigquery.NewClient(context.Background(), "project-A", option.WithoutAuthentication())
+	require.NoError(t, err)
+	t.Cleanup(func() { testutil.CheckedClose(t, client) })
+
+	cases := []struct {
+		name        string
+		opts        driverbase.BulkIngestOptions
+		qcfg        bigquery.QueryConfig
+		wantProject string
+		wantDataset string
+		wantErr     adbc.Status
+	}{
+		{
+			name:        "explicit catalog and schema override defaults",
+			opts:        driverbase.BulkIngestOptions{CatalogName: "project-C", SchemaName: "ds-C", TableName: "tbl"},
+			qcfg:        bigquery.QueryConfig{DefaultProjectID: "project-B", DefaultDatasetID: "ds-B"},
+			wantProject: "project-C",
+			wantDataset: "ds-C",
+		},
+		{
+			name:        "default project with explicit schema",
+			opts:        driverbase.BulkIngestOptions{SchemaName: "ds-C", TableName: "tbl"},
+			qcfg:        bigquery.QueryConfig{DefaultProjectID: "project-B", DefaultDatasetID: "ds-B"},
+			wantProject: "project-B",
+			wantDataset: "ds-C",
+		},
+		{
+			name:        "default project and default dataset",
+			opts:        driverbase.BulkIngestOptions{TableName: "tbl"},
+			qcfg:        bigquery.QueryConfig{DefaultProjectID: "project-B", DefaultDatasetID: "ds-B"},
+			wantProject: "project-B",
+			wantDataset: "ds-B",
+		},
+		{
+			name:        "fallback to client project when default project empty",
+			opts:        driverbase.BulkIngestOptions{TableName: "tbl"},
+			qcfg:        bigquery.QueryConfig{DefaultDatasetID: "ds-B"},
+			wantProject: "project-A",
+			wantDataset: "ds-B",
+		},
+		{
+			name:    "missing schema returns invalid state",
+			opts:    driverbase.BulkIngestOptions{TableName: "tbl"},
+			qcfg:    bigquery.QueryConfig{DefaultProjectID: "project-B"},
+			wantErr: adbc.StatusInvalidState,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tbl, err := resolveIngestTable(client, &tc.opts, tc.qcfg)
+			if tc.wantErr != adbc.StatusOK {
+				requireStatus(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantProject, tbl.ProjectID)
+			require.Equal(t, tc.wantDataset, tbl.DatasetID)
+			require.Equal(t, "tbl", tbl.TableID)
+		})
+	}
+}
+
+func TestNewClientRejectsAnonymousWithImpersonation(t *testing.T) {
+	c := newTestConnection(OptionValueAuthTypeAnonymous)
+	c.impersonateTargetPrincipal = "target@test-project.iam.gserviceaccount.com"
+	c.impersonateScopes = []string{"https://www.googleapis.com/auth/cloud-platform"}
+
+	err := c.newClient(context.Background())
+	require.Error(t, err)
+	var adbcErr adbc.Error
+	require.ErrorAs(t, err, &adbcErr)
+	require.Equal(t, adbc.StatusInvalidArgument, adbcErr.Code)
+	require.Contains(t, adbcErr.Msg, "impersonation cannot be used with anonymous")
+	require.Nil(t, c.client)
+}
+
+func TestNewClientImpersonationForwardsBaseCredentials(t *testing.T) {
+	t.Run("does_not_fallback_to_host_ADC_on_invalid_base_key", func(t *testing.T) {
+		// Valid ADC trap: if impersonate.CredentialsTokenSource dropped base
+		// authOptions, it would succeed via GOOGLE_APPLICATION_CREDENTIALS.
+		adcFile := filepath.Join(t.TempDir(), "adc-trap.json")
+		require.NoError(t, os.WriteFile(adcFile, []byte(makeTestServiceAccountJSON(t)), 0o600))
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcFile)
+
+		c := newTestConnection(OptionValueAuthTypeJSONCredentialString)
+		// Valid "type" so JSON type detection succeeds, but missing required SA
+		// fields so impersonate.CredentialsTokenSource's htransport.NewClient
+		// rejects it immediately if base authOptions were forwarded.
+		c.credentials = `{"type":"service_account"}`
+		c.impersonateTargetPrincipal = "target@test-project.iam.gserviceaccount.com"
+		c.impersonateScopes = []string{"https://www.googleapis.com/auth/cloud-platform"}
+
+		err := c.newClient(context.Background())
+		require.Error(t, err)
+		var adbcErr adbc.Error
+		require.ErrorAs(t, err, &adbcErr)
+		require.Equal(t, adbc.StatusInvalidArgument, adbcErr.Code)
+		require.Contains(t, adbcErr.Msg, "failed to create impersonated token source")
+		require.Nil(t, c.client)
+	})
+
+	t.Run("uses_explicit_base_credentials_without_host_ADC", func(t *testing.T) {
+		// Point ADC to a nonexistent path so any ADC fallback fails.
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "does-not-exist.json"))
+
+		c := newTestConnection(OptionValueAuthTypeJSONCredentialString)
+		c.credentials = makeTestServiceAccountJSON(t)
+		c.quotaProject = "billing-project"
+		c.impersonateTargetPrincipal = "target@test-project.iam.gserviceaccount.com"
+		c.impersonateScopes = []string{"https://www.googleapis.com/auth/cloud-platform"}
+
+		require.NoError(t, c.newClient(context.Background()))
+		defer testutil.CheckedCloseWithContext(t, c, context.Background())
+
+		require.NotNil(t, c.client)
+		// TokenSource + QuotaProject + UserAgent = 3 storage options
+		storageOpts := c.getStorageAuthOptions()
+		require.Len(t, storageOpts, 3)
+
+		// Verify defensive cloning prevents external mutation of stored options
+		storageOpts[0] = nil
+		require.NotNil(t, c.storageAuthOptions[0])
+	})
+}
+
+func TestStorageWriteBulkIngestPropagatesAuthOptions(t *testing.T) {
+	schema := arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int64}}, nil)
+
+	t.Run("fails_closed_when_storage_options_unset", func(t *testing.T) {
+		// Even with valid host ADC, missing storageAuthOptions must not fall back.
+		adcFile := filepath.Join(t.TempDir(), "adc-trap.json")
+		require.NoError(t, os.WriteFile(adcFile, []byte(makeTestServiceAccountJSON(t)), 0o600))
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcFile)
+
+		impl := &storageWriteBulkIngestImpl{
+			schema: schema,
+			logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+			options: driverbase.BulkIngestOptions{
+				CatalogName: "test-project",
+				SchemaName:  "test-dataset",
+				TableName:   "test-table",
+			},
+		}
+		err := impl.Init(context.Background())
+		require.Error(t, err)
+		var adbcErr adbc.Error
+		require.ErrorAs(t, err, &adbcErr)
+		require.Equal(t, adbc.StatusInvalidState, adbcErr.Code)
+		require.Nil(t, impl.writeClient)
+	})
+
+	t.Run("initializes_write_client_with_connection_credentials_without_host_ADC", func(t *testing.T) {
+		// Point ADC to a nonexistent path so BigQueryWriteClient can only succeed
+		// if it receives the connection's explicit credentials via storageAuthOptions.
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "does-not-exist.json"))
+
+		for _, tc := range []struct {
+			name        string
+			setupConn   func(*connectionImpl)
+			expectedLen int
+		}{
+			{
+				name: "json_credential_string",
+				setupConn: func(c *connectionImpl) {
+					c.authType = OptionValueAuthTypeJSONCredentialString
+					c.credentials = makeTestServiceAccountJSON(t)
+				},
+				expectedLen: 2, // WithAuthCredentialsJSON + WithUserAgent
+			},
+			{
+				name: "impersonated_with_base_json",
+				setupConn: func(c *connectionImpl) {
+					c.authType = OptionValueAuthTypeJSONCredentialString
+					c.credentials = makeTestServiceAccountJSON(t)
+					c.impersonateTargetPrincipal = "target@test-project.iam.gserviceaccount.com"
+					c.impersonateScopes = []string{"https://www.googleapis.com/auth/cloud-platform"}
+				},
+				expectedLen: 2, // WithTokenSource + WithUserAgent
+			},
+			{
+				name: "anonymous_with_storage_endpoint",
+				setupConn: func(c *connectionImpl) {
+					c.authType = OptionValueAuthTypeAnonymous
+					c.storageEndpoint = "127.0.0.1:9060"
+				},
+				expectedLen: 4, // WithoutAuthentication + WithUserAgent + WithEndpoint + WithGRPCDialOption
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := newTestConnection("")
+				tc.setupConn(c)
+				require.NoError(t, c.newClient(context.Background()))
+				defer testutil.CheckedCloseWithContext(t, c, context.Background())
+
+				opts := c.getStorageAuthOptions()
+				require.Len(t, opts, tc.expectedLen)
+
+				impl := &storageWriteBulkIngestImpl{
+					schema: schema,
+					logger: c.Logger,
+					options: driverbase.BulkIngestOptions{
+						CatalogName: "test-project",
+						SchemaName:  "test-dataset",
+						TableName:   "test-table",
+					},
+					client:             c.client,
+					storageAuthOptions: opts,
+				}
+				require.NoError(t, impl.Init(context.Background()))
+				defer func() {
+					if err := impl.Finalize(context.Background(), false); err != nil {
+						t.Errorf("failed to finalize storage write ingest: %v", err)
+					}
+				}()
+				require.NotNil(t, impl.writeClient)
+			})
+		}
+	})
+}
+
+func TestStorageWriteUsesValidatedFileSnapshot(t *testing.T) {
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "does-not-exist.json"))
+
+	credFile := filepath.Join(t.TempDir(), "sa.json")
+	require.NoError(t, os.WriteFile(credFile, []byte(makeTestServiceAccountJSON(t)), 0o600))
+
+	c := newTestConnection(OptionValueAuthTypeJSONCredentialFile)
+	c.credentialsType = option.ServiceAccount
+	c.credentials = credFile
+	require.NoError(t, c.newClient(context.Background()))
+	defer testutil.CheckedCloseWithContext(t, c, context.Background())
+
+	// Mutate the file on disk after Open; Storage Write must reuse the validated bytes
+	// captured at Open rather than re-reading the path without type validation.
+	require.NoError(t, os.WriteFile(credFile, []byte(`{"type":"external_account"}`), 0o600))
+
+	schema := arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int64}}, nil)
+	impl := &storageWriteBulkIngestImpl{
+		schema: schema,
+		logger: c.Logger,
+		options: driverbase.BulkIngestOptions{
+			CatalogName: "test-project",
+			SchemaName:  "test-dataset",
+			TableName:   "test-table",
+		},
+		client:             c.client,
+		storageAuthOptions: c.getStorageAuthOptions(),
+	}
+	require.NoError(t, impl.Init(context.Background()))
+	defer func() {
+		if err := impl.Finalize(context.Background(), false); err != nil {
+			t.Errorf("failed to finalize storage write ingest: %v", err)
+		}
+	}()
+	require.NotNil(t, impl.writeClient)
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestImpersonationAuthOptionsIncludeQuotaProject(t *testing.T) {
+	c := newTestConnection(OptionValueAuthTypeUserAuthentication)
+	c.quotaProject = "billing-project"
+
+	baseOpts := []option.ClientOption{
+		option.WithTokenSource(oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "base-token"})),
+	}
+	impOpts := c.impersonationAuthOptions(baseOpts)
+
+	var gotQuotaProject string
+	rt, err := htransport.NewTransport(context.Background(), roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		gotQuotaProject = req.Header.Get("X-goog-user-project")
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Body:       io.NopCloser(strings.NewReader(`{}`)),
+			Header:     make(http.Header),
+		}, nil
+	}), impOpts...)
+	require.NoError(t, err)
+
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "https://iamcredentials.googleapis.com/v1/test", nil)
+	require.NoError(t, err)
+	resp, err := rt.RoundTrip(req)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+	require.Equal(t, "billing-project", gotQuotaProject)
+}
+
+func TestGetOptionWriteOnlyAuthOptions(t *testing.T) {
+	ctx := context.Background()
+
+	writeOnlyOpts := []struct {
+		canonical string
+		legacy    string
+		value     string
+	}{
+		{
+			canonical: OptionAuthCredentials,
+			legacy:    "adbc.bigquery.sql.auth_credentials",
+			value:     `{"type":"service_account","private_key":"test-cred-material-1"}`,
+		},
+		{
+			canonical: OptionAuthClientSecret,
+			legacy:    "adbc.bigquery.sql.auth.client_secret",
+			value:     "test-client-secret-value",
+		},
+		{
+			canonical: OptionAuthRefreshToken,
+			legacy:    "adbc.bigquery.sql.auth.refresh_token",
+			value:     "test-refresh-token-value",
+		},
+	}
+
+	for _, target := range []struct {
+		name string
+		opts interface {
+			SetOption(context.Context, string, string) error
+			GetOption(context.Context, string) (string, error)
+		}
+	}{
+		{"database", &databaseImpl{}},
+		{"connection", &connectionImpl{}},
+	} {
+		t.Run(target.name, func(t *testing.T) {
+			// Also verify json_credential_file mode keeps credentials write-only.
+			require.NoError(t, target.opts.SetOption(ctx, OptionAuthType, OptionValueAuthTypeJSONCredentialFile))
+
+			for _, tc := range writeOnlyOpts {
+				// Unset write-only options return StatusNotFound.
+				_, err := target.opts.GetOption(ctx, tc.canonical)
+				requireStatus(t, err, adbc.StatusNotFound)
+
+				// Setting via canonical or legacy key still returns StatusNotFound on read.
+				for _, setKey := range []string{tc.canonical, tc.legacy} {
+					require.NoError(t, target.opts.SetOption(ctx, setKey, tc.value))
+					for _, getKey := range []string{tc.canonical, tc.legacy} {
+						_, err := target.opts.GetOption(ctx, getKey)
+						requireStatus(t, err, adbc.StatusNotFound)
+						require.Contains(t, err.Error(), "write-only")
+					}
+				}
+			}
+
+			// Non-sensitive options remain readable.
+			require.NoError(t, target.opts.SetOption(ctx, OptionAuthClientID, "public-client-id"))
+			gotClientID, err := target.opts.GetOption(ctx, OptionAuthClientID)
+			require.NoError(t, err)
+			require.Equal(t, "public-client-id", gotClientID)
+		})
+	}
+}
+
+func TestStatementGetOptionDelegatesWriteOnlyAuthOptions(t *testing.T) {
+	ctx := context.Background()
+	connImpl := &connectionImpl{
+		authType:              OptionValueAuthTypeUserAuthentication,
+		credentialsType:       "service_account",
+		credentials:           `{"type":"service_account","private_key":"test-cred-material-2"}`,
+		clientID:              "test-client-id",
+		clientSecret:          "test-client-secret",
+		refreshToken:          "test-refresh-token",
+		catalog:               "test-project",
+		dbSchema:              "test-dataset",
+		bulkIngestMethod:      OptionValueBulkIngestMethodStorageWrite,
+		bulkIngestCompression: OptionValueCompressionZSTD,
+	}
+	connImpl.SetTraceParent("00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+	st := &statement{
+		cnxn:          connImpl,
+		parameterMode: OptionValueQueryParameterModePositional,
+	}
+
+	// Write-only auth options remain unreadable through statement delegation.
+	for _, key := range []string{
+		OptionAuthCredentials,
+		OptionAuthClientSecret,
+		OptionAuthRefreshToken,
+		"adbc.bigquery.sql.auth_credentials",
+		"adbc.bigquery.sql.auth.client_secret",
+		"adbc.bigquery.sql.auth.refresh_token",
+	} {
+		_, err := st.GetOption(ctx, key)
+		requireStatus(t, err, adbc.StatusNotFound)
+		require.Contains(t, err.Error(), "write-only")
+	}
+
+	// Non-sensitive connection and statement options continue to resolve.
+	for key, want := range map[string]string{
+		OptionProjectID:                    "test-project",
+		OptionDatasetID:                    "test-dataset",
+		OptionAuthClientID:                 "test-client-id",
+		OptionBulkIngestMethod:             OptionValueBulkIngestMethodStorageWrite,
+		OptionBulkIngestCompression:        OptionValueCompressionZSTD,
+		OptionQueryParameterMode:           OptionValueQueryParameterModePositional,
+		adbc.OptionKeyTelemetryTraceParent: "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01",
+	} {
+		got, err := st.GetOption(ctx, key)
+		require.NoError(t, err, "key=%s", key)
+		require.Equal(t, want, got, "key=%s", key)
+	}
+}
+
+func TestNewClientCredentialFileErrorsAndDebugLogs(t *testing.T) {
+	const (
+		inlineJSONMarker = "inline-json-marker"
+		multilineMarker  = "multiline-marker"
+		shortTokenMarker = "short-access-token-sentinel"
+		longBlobMarker   = "long-blob-marker"
+	)
+	inlineJSON := `{"type":"service_account","private_key":"` + inlineJSONMarker + `"}`
+	multilineCred := "first-line\n" + multilineMarker
+	longBlob := strings.Repeat("a", 300) + longBlobMarker
+	missingPath := filepath.Join(t.TempDir(), "missing-cred.json")
+
+	emptyFile := filepath.Join(t.TempDir(), "empty-cred.json")
+	require.NoError(t, os.WriteFile(emptyFile, nil, 0o600))
+
+	whitespaceFile := filepath.Join(t.TempDir(), "whitespace-cred.json")
+	require.NoError(t, os.WriteFile(whitespaceFile, []byte(" \t\n "), 0o600))
+
+	invalidJSONFile := filepath.Join(t.TempDir(), "invalid-json.json")
+	require.NoError(t, os.WriteFile(invalidJSONFile, []byte(`not-json`), 0o600))
+
+	cases := []struct {
+		name            string
+		authType        string
+		credentials     string
+		credentialsType option.CredentialsType
+		wantErrSubs     []string
+		forbidden       string
+	}{
+		{
+			name:        "empty file path with auto-detected credential type",
+			authType:    OptionValueAuthTypeJSONCredentialFile,
+			credentials: "",
+			wantErrSubs: []string{"`bigquery.auth.credentials` parameter is empty"},
+		},
+		{
+			name:            "empty file path with explicit credential type",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     "",
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"`bigquery.auth.credentials` parameter is empty"},
+		},
+		{
+			name:            "empty JSON string with explicit credential type",
+			authType:        OptionValueAuthTypeJSONCredentialString,
+			credentials:     "   ",
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"`bigquery.auth.credentials` parameter is empty"},
+		},
+		{
+			name:        "inline JSON with auto-detected credential type",
+			authType:    OptionValueAuthTypeJSONCredentialFile,
+			credentials: inlineJSON,
+			wantErrSubs: []string{"credential file path appears to be inline JSON"},
+			forbidden:   inlineJSONMarker,
+		},
+		{
+			name:            "inline JSON with explicit credential type",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     inlineJSON,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"credential file path appears to be inline JSON"},
+			forbidden:       inlineJSONMarker,
+		},
+		{
+			name:            "carriage return path gets single-line path advice",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     "C:\\keys\\sa.json\r",
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"credential file path must be a single-line file path"},
+			forbidden:       "sa.json",
+		},
+		{
+			name:            "multiline credentials with explicit credential type",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     multilineCred,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"credential file path must be a single-line file path"},
+			forbidden:       multilineMarker,
+		},
+		{
+			name:            "short single-line token omits value from read error",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     shortTokenMarker,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"failed to read credential file:"},
+			forbidden:       shortTokenMarker,
+		},
+		{
+			name:            "long single-line value omits value from read error",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     longBlob,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"failed to read credential file:"},
+			forbidden:       longBlobMarker,
+		},
+		{
+			name:        "missing path omits path and retains OS diagnostic",
+			authType:    OptionValueAuthTypeJSONCredentialFile,
+			credentials: missingPath,
+			wantErrSubs: []string{"failed to read credential file:"},
+			forbidden:   "missing-cred.json",
+		},
+		{
+			name:            "missing path with explicit credential type omits path",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     missingPath,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"failed to read credential file:"},
+			forbidden:       "missing-cred.json",
+		},
+		{
+			name:            "empty file with explicit credential type",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     emptyFile,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"credential file is empty"},
+			forbidden:       "empty-cred.json",
+		},
+		{
+			name:            "whitespace-only file with explicit credential type",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     whitespaceFile,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"credential file is empty"},
+			forbidden:       "whitespace-cred.json",
+		},
+		{
+			name:        "invalid JSON file with auto-detected credential type",
+			authType:    OptionValueAuthTypeJSONCredentialFile,
+			credentials: invalidJSONFile,
+			wantErrSubs: []string{"failed to detect credential type from file", "invalid-json.json"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logBuf bytes.Buffer
+			logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{
+				Level: slog.LevelDebug,
+			}))
+			c := &connectionImpl{
+				Logger:          logger,
+				catalog:         "test-project",
+				authType:        tc.authType,
+				credentialsType: tc.credentialsType,
+				credentials:     tc.credentials,
+			}
+
+			err := c.newClient(context.Background())
+			requireStatus(t, err, adbc.StatusInvalidArgument)
+			for _, sub := range tc.wantErrSubs {
+				require.Contains(t, err.Error(), sub)
+			}
+			if tc.forbidden != "" {
+				require.NotContains(t, err.Error(), tc.forbidden)
+				require.NotContains(t, logBuf.String(), tc.forbidden)
+			}
+		})
+	}
+
+	t.Run("valid file logs file path after successful read", func(t *testing.T) {
+		key, err := rsa.GenerateKey(rand.Reader, 2048)
+		require.NoError(t, err)
+		keyBytes, err := x509.MarshalPKCS8PrivateKey(key)
+		require.NoError(t, err)
+		pemKey := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: keyBytes})
+
+		credJSON, err := json.Marshal(map[string]string{
+			"type":         "service_account",
+			"project_id":   "test-project",
+			"client_email": "test@test-project.iam.gserviceaccount.com",
+			"private_key":  string(pemKey),
+			"token_uri":    "https://oauth2.googleapis.com/token",
+		})
+		require.NoError(t, err)
+
+		validFile := filepath.Join(t.TempDir(), "valid-sa.json")
+		require.NoError(t, os.WriteFile(validFile, credJSON, 0o600))
+
+		var logBuf bytes.Buffer
+		logger := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{
+			Level: slog.LevelDebug,
+		}))
+		c := &connectionImpl{
+			Logger:      logger,
+			catalog:     "test-project",
+			authType:    OptionValueAuthTypeJSONCredentialFile,
+			credentials: validFile,
+		}
+
+		require.NoError(t, c.newClient(context.Background()))
+		defer testutil.CheckedClose(t, c.client)
+
+		logs := logBuf.String()
+		require.Contains(t, logs, "Using JSON credential file")
+		require.Contains(t, logs, "valid-sa.json")
+		require.Contains(t, logs, "credentialType=service_account")
+	})
 }
