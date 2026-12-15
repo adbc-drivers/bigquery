@@ -385,10 +385,18 @@ func (st *statement) SetOptionInt(ctx context.Context, key string, value int64) 
 	case OptionQueryJobTimeout:
 		st.queryConfig.JobTimeout = time.Duration(value) * time.Millisecond
 	case OptionQueryResultBufferSize:
-		st.resultRecordBufferSize = int(value)
+		v, err := validatePositiveIntOption(key, value, maxQueryResultBufferSize)
+		if err != nil {
+			return err
+		}
+		st.resultRecordBufferSize = v
 		return nil
 	case OptionQueryPrefetchConcurrency:
-		st.prefetchConcurrency = int(value)
+		v, err := validatePositiveIntOption(key, value, math.MaxInt)
+		if err != nil {
+			return err
+		}
+		st.prefetchConcurrency = v
 		return nil
 	case OptionQueryPartitionsMaxStreams, OptionQueryPartitionsTargetRowsPerStream:
 		return st.setPartitionOption(key, value)
@@ -1009,7 +1017,10 @@ func (st *statement) ExecutePartitions(ctx context.Context) (*arrow.Schema, adbc
 
 	query := st.query()
 
-	activeJob := st.beginJob(st.cnxn.client, &query.JobIDConfig)
+	activeJob, err := st.beginJob(ctx, st.cnxn.client, &query.JobIDConfig)
+	if err != nil {
+		return nil, adbc.Partitions{}, -1, err
+	}
 	defer st.finishJob(ctx, st.cnxn.Logger, activeJob)
 
 	job, err := query.Run(ctx)

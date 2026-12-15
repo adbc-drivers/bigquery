@@ -117,7 +117,10 @@ func (bi *bigqueryBulkIngestImpl) Copy(ctx context.Context, chunk driverbase.Bul
 	// storage and do a single upload.  That may or may not be preferable
 	// (less parallelism, but BigQuery itself will guarantee atomicity)
 	loader.CreateDisposition = bigquery.CreateNever
-	activeJob := bi.statement.beginJob(bi.client, &loader.JobIDConfig)
+	activeJob, err := bi.statement.beginJob(ctx, bi.client, &loader.JobIDConfig)
+	if err != nil {
+		return err
+	}
 	defer bi.statement.finishJob(ctx, bi.logger, activeJob)
 
 	job, err := loader.Run(ctx)
