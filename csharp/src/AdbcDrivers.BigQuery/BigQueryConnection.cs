@@ -22,12 +22,15 @@
 */
 
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.IO;
 using System.Linq;
 using System.Net;
 using System.Net.Http;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -66,6 +69,25 @@ namespace AdbcDrivers.BigQuery
         // Note: this needs to be set before the constructor runs
         private readonly string _traceInstanceId = Guid.NewGuid().ToString("N");
         private readonly FileActivityListener? _fileActivityListener;
+        private string? _tracesLocation;
+
+        private static readonly ConcurrentDictionary<string, byte> s_activeTraceInstanceIds =
+            new ConcurrentDictionary<string, byte>(StringComparer.OrdinalIgnoreCase);
+
+        private static readonly Regex ScopedTraceFilePattern = new Regex(
+            @"\A" + Regex.Escape(BigQueryUtils.BigQueryAssemblyName) + @"-(?<instance>[0-9a-f]{32})-trace-\d{4}-\d{2}-\d{2}-\d{2}-\d{2}-\d{2}-\d{6}-(?<pid>\d+)\.log\z",
+            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant,
+            TimeSpan.FromMilliseconds(100));
+
+#if NET5_0_OR_GREATER
+        private static readonly Lazy<int> s_currentProcessId = new Lazy<int>(() => Environment.ProcessId, isThreadSafe: true);
+#else
+        private static readonly Lazy<int> s_currentProcessId = new Lazy<int>(() =>
+        {
+            using Process process = Process.GetCurrentProcess();
+            return process.Id;
+        }, isThreadSafe: true);
+#endif
 
         private readonly string infoDriverArrowVersion = BigQueryUtils.GetAssemblyVersion(typeof(IArrowArray));
 
@@ -221,13 +243,20 @@ namespace AdbcDrivers.BigQuery
         }
 
         /// <summary>
-        /// Conditional used to determines if it is safe to trace
+        /// Determines whether SQL query text (<c>db.query.text</c>) should be recorded on tracing activities.
         /// </summary>
         /// <remarks>
-        /// It is safe to write to some output types (ie, files) but not others (ie, a shared resource).
+        /// Disabled by default because <see cref="Activity"/> tags are visible to all listeners attached in the process
+        /// (including external OpenTelemetry exporters). Set the host environment variable
+        /// <see cref="BigQueryConstants.TraceQueryTextEnvironmentVariable"/> to <c>true</c> to opt in.
         /// </remarks>
-        /// <returns></returns>
-        internal bool IsSafeToTrace => _fileActivityListener != null;
+        internal bool IsSafeToTrace => IsQueryTextTracingEnabled();
+
+        internal static bool IsQueryTextTracingEnabled()
+        {
+            string? value = Environment.GetEnvironmentVariable(BigQueryConstants.TraceQueryTextEnvironmentVariable);
+            return bool.TryParse(value, out bool enabled) && enabled;
+        }
 
         internal bool CreateLargeResultsDataset { get; private set; } = true;
 
@@ -332,23 +361,396 @@ namespace AdbcDrivers.BigQuery
             properties.TryGetValue(ListenersOptions.AdbcFile.Location, out string? adbcFileLocation);
             properties.TryGetValue(ListenersOptions.AdbcFile.MaxTraceFileSizeKb, out string? maxTraceFileSizeKbOption);
             properties.TryGetValue(ListenersOptions.AdbcFile.MaxTraceFiles, out string? maxTraceFilesOption);
-            long maxTraceFileSizeKb = long.TryParse(maxTraceFileSizeKbOption, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsedMaxTraceFileSizeKb) && parsedMaxTraceFileSizeKb > 0
-                ? parsedMaxTraceFileSizeKb
-                : FileActivityListener.MaxFileSizeKbDefault;
-            int maxTraceFiles = int.TryParse(maxTraceFilesOption, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsedMaxTraceFiles) && parsedMaxTraceFiles > 0
-                ? parsedMaxTraceFiles
-                : FileActivityListener.MaxTraceFilesDefault;
+
+            long maxTraceFileSizeKb = ParseMaxTraceFileSizeKb(maxTraceFileSizeKbOption);
+            int maxTraceFiles = ParseMaxTraceFiles(maxTraceFilesOption);
+
+            string? effectiveExporter = string.IsNullOrWhiteSpace(exporterOption)
+                ? Environment.GetEnvironmentVariable(ListenersOptions.Environment.Exporter)
+                : exporterOption;
+            bool isAdbcFileExporter = string.Equals(
+                effectiveExporter,
+                ListenersOptions.Exporters.AdbcFile,
+                StringComparison.OrdinalIgnoreCase);
+
+            string? validatedLocation = null;
+            if (!string.IsNullOrEmpty(adbcFileLocation))
+            {
+                validatedLocation = ResolveValidatedTracesLocation(adbcFileLocation);
+            }
+            else if (isAdbcFileExporter)
+            {
+                validatedLocation = ResolveValidatedTracesLocation(null);
+            }
+
+            if (!isAdbcFileExporter)
+            {
+                fileActivityListener = null;
+                return false;
+            }
+
+            // Scope the trace file base name to this connection instance so file rotation
+            // only removes files produced by this connection while active.
+            string traceFileBaseName = $"{AssemblyName}-{_traceInstanceId}";
+            s_activeTraceInstanceIds[_traceInstanceId] = 0;
 
             // This listener will only listen for activity from this specific connection instance.
             bool shouldListenTo(ActivitySource source) => source.Tags?.Any(t => ReferenceEquals(t.Key, _traceInstanceId)) == true;
-            return FileActivityListener.TryActivateFileListener(
-                AssemblyName,
+            bool activated = FileActivityListener.TryActivateFileListener(
+                traceFileBaseName,
                 exporterOption,
                 out fileActivityListener,
                 shouldListenTo: shouldListenTo,
-                tracesLocation: adbcFileLocation,
+                tracesLocation: validatedLocation,
                 maxTraceFileSizeKb: maxTraceFileSizeKb,
                 maxTraceFiles: maxTraceFiles);
+
+            if (activated)
+            {
+                _tracesLocation = validatedLocation;
+                if (!string.IsNullOrEmpty(validatedLocation))
+                {
+                    TryPruneClosedConnectionTraceFiles(validatedLocation!);
+                }
+            }
+            else
+            {
+                s_activeTraceInstanceIds.TryRemove(_traceInstanceId, out _);
+            }
+
+            return activated;
+        }
+
+        private readonly struct TraceFileEntry
+        {
+            public TraceFileEntry(FileInfo file, string instanceId, int processId)
+            {
+                File = file;
+                InstanceId = instanceId;
+                ProcessId = processId;
+            }
+
+            public FileInfo File { get; }
+            public string InstanceId { get; }
+            public int ProcessId { get; }
+        }
+
+        private static void TryPruneClosedConnectionTraceFiles(string tracesLocation)
+        {
+            try
+            {
+                PruneClosedConnectionTraceFiles(tracesLocation, BigQueryConstants.MaxAllowedTraceFiles);
+            }
+            catch
+            {
+                // Best-effort cleanup of closed connections' trace files.
+            }
+        }
+
+        /// <summary>
+        /// Enforces bounded retention for trace files left behind by closed connections in
+        /// <paramref name="tracesLocation"/>, deleting the oldest inactive files beyond
+        /// <paramref name="maxRetainedFiles"/> while preserving active writers' files and unrelated files.
+        /// </summary>
+        internal static void PruneClosedConnectionTraceFiles(string tracesLocation, int maxRetainedFiles)
+        {
+            if (maxRetainedFiles < 0 || !Directory.Exists(tracesLocation))
+            {
+                return;
+            }
+
+            DirectoryInfo directory = new DirectoryInfo(tracesLocation);
+            string searchPattern = $"{BigQueryUtils.BigQueryAssemblyName}-*-trace-*.log";
+            var matchedFiles = new List<TraceFileEntry>();
+
+            foreach (FileInfo file in directory.EnumerateFiles(searchPattern, SearchOption.TopDirectoryOnly))
+            {
+                Match match = ScopedTraceFilePattern.Match(file.Name);
+                if (!match.Success)
+                {
+                    continue;
+                }
+
+                if (!int.TryParse(match.Groups["pid"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out int pid))
+                {
+                    continue;
+                }
+
+                matchedFiles.Add(new TraceFileEntry(file, match.Groups["instance"].Value, pid));
+            }
+
+            if (matchedFiles.Count <= maxRetainedFiles)
+            {
+                return;
+            }
+
+            int currentPid = s_currentProcessId.Value;
+            var externalProcessAlive = new Dictionary<int, bool>();
+            var closedFiles = new List<FileInfo>();
+
+            foreach (TraceFileEntry entry in matchedFiles)
+            {
+                if (IsTraceFileFromActiveWriter(entry.InstanceId, entry.ProcessId, currentPid, externalProcessAlive))
+                {
+                    continue;
+                }
+
+                closedFiles.Add(entry.File);
+            }
+
+            if (closedFiles.Count <= maxRetainedFiles)
+            {
+                return;
+            }
+
+            List<FileInfo> orderedClosedFiles = closedFiles
+                .OrderByDescending(f => f.LastWriteTimeUtc.Ticks)
+                .ThenByDescending(f => f.Name, StringComparer.Ordinal)
+                .ToList();
+
+            for (int i = orderedClosedFiles.Count - 1; i >= maxRetainedFiles; i--)
+            {
+                try
+                {
+                    orderedClosedFiles[i].Delete();
+                }
+                catch (IOException)
+                {
+                    // Ignore files concurrently locked or removed by another writer/pruner.
+                }
+                catch (UnauthorizedAccessException)
+                {
+                    // Ignore files locked or owned by another user/process.
+                }
+            }
+        }
+
+        private static bool IsTraceFileFromActiveWriter(
+            string instanceId,
+            int pid,
+            int currentPid,
+            Dictionary<int, bool> externalProcessAlive)
+        {
+            if (pid == currentPid)
+            {
+                return s_activeTraceInstanceIds.ContainsKey(instanceId);
+            }
+
+            if (externalProcessAlive.TryGetValue(pid, out bool isAlive))
+            {
+                return isAlive;
+            }
+
+            isAlive = IsProcessAlive(pid);
+            externalProcessAlive[pid] = isAlive;
+            return isAlive;
+        }
+
+        private static bool IsProcessAlive(int pid)
+        {
+            try
+            {
+                using Process process = Process.GetProcessById(pid);
+                return !process.HasExited;
+            }
+            catch (ArgumentException)
+            {
+                // Process with this PID is not running.
+                return false;
+            }
+            catch
+            {
+                // Treat as active if process status cannot be queried.
+                return true;
+            }
+        }
+
+        internal static string GetDefaultTracesLocation() =>
+            new DirectoryInfo(
+                Path.Combine(
+                    Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+                    "Apache.Arrow.Adbc",
+                    "Traces")).FullName;
+
+        internal static long ParseMaxTraceFileSizeKb(string? value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return FileActivityListener.MaxFileSizeKbDefault;
+            }
+
+            if (!long.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out long parsed) ||
+                parsed < 1 ||
+                parsed > BigQueryConstants.MaxAllowedTraceFileSizeKb)
+            {
+                throw new ArgumentException(
+                    $"The value '{value}' for parameter '{ListenersOptions.AdbcFile.MaxTraceFileSizeKb}' must be an integer between 1 and {BigQueryConstants.MaxAllowedTraceFileSizeKb}.");
+            }
+
+            return parsed;
+        }
+
+        internal static int ParseMaxTraceFiles(string? value)
+        {
+            if (string.IsNullOrEmpty(value))
+            {
+                return FileActivityListener.MaxTraceFilesDefault;
+            }
+
+            if (!int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) ||
+                parsed < 1 ||
+                parsed > BigQueryConstants.MaxAllowedTraceFiles)
+            {
+                throw new ArgumentException(
+                    $"The value '{value}' for parameter '{ListenersOptions.AdbcFile.MaxTraceFiles}' must be an integer between 1 and {BigQueryConstants.MaxAllowedTraceFiles}.");
+            }
+
+            return parsed;
+        }
+
+        internal static string ResolveValidatedTracesLocation(string? configuredLocation, string? defaultTracesRoot = null)
+        {
+            string baseRoot = NormalizeDirectoryPath(defaultTracesRoot ?? GetDefaultTracesLocation());
+
+            if (configuredLocation == null)
+            {
+                ValidateNoReparsePointsOrNonDirectories(baseRoot, baseRoot, baseRoot);
+                return baseRoot;
+            }
+
+            if (string.IsNullOrWhiteSpace(configuredLocation) ||
+                configuredLocation.IndexOf('\0') >= 0 ||
+                configuredLocation.IndexOfAny(Path.GetInvalidPathChars()) >= 0)
+            {
+                throw new ArgumentException(
+                    $"The value '{configuredLocation}' for parameter '{ListenersOptions.AdbcFile.Location}' is not a valid directory path.");
+            }
+
+            // Reject parent-directory traversal segments before normalization, even when
+            // normalization would land back inside the traces root (e.g. "../Traces/child" or "child/../other").
+            string[] rawSegments = configuredLocation.Split(new[] { '/', '\\' }, StringSplitOptions.None);
+            if (rawSegments.Any(segment => segment.Equals("..", StringComparison.Ordinal)))
+            {
+                throw new ArgumentException(
+                    $"The value '{configuredLocation}' for parameter '{ListenersOptions.AdbcFile.Location}' cannot contain parent directory traversal segments ('..').");
+            }
+
+            string candidate;
+            try
+            {
+                string combined = Path.IsPathRooted(configuredLocation)
+                    ? configuredLocation
+                    : Path.Combine(baseRoot, configuredLocation);
+                candidate = NormalizeDirectoryPath(combined);
+            }
+            catch (Exception ex) when (ex is ArgumentException || ex is NotSupportedException || ex is PathTooLongException)
+            {
+                throw new ArgumentException(
+                    $"The value '{configuredLocation}' for parameter '{ListenersOptions.AdbcFile.Location}' is not a valid directory path.",
+                    ex);
+            }
+
+            StringComparison pathComparison = RuntimeInformation.IsOSPlatform(OSPlatform.Windows)
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+
+            string rootWithSeparator = baseRoot.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
+                ? baseRoot
+                : baseRoot + Path.DirectorySeparatorChar;
+
+            if (!candidate.Equals(baseRoot, pathComparison) &&
+                !candidate.StartsWith(rootWithSeparator, pathComparison))
+            {
+                throw new ArgumentException(
+                    $"The value '{configuredLocation}' for parameter '{ListenersOptions.AdbcFile.Location}' must be within the default traces directory '{baseRoot}'.");
+            }
+
+            ValidateNoReparsePointsOrNonDirectories(baseRoot, candidate, configuredLocation);
+            return candidate;
+        }
+
+        private static string NormalizeDirectoryPath(string path)
+        {
+            string fullPath = Path.GetFullPath(path);
+            string? pathRoot = Path.GetPathRoot(fullPath);
+            if (string.IsNullOrEmpty(pathRoot) || fullPath.Equals(pathRoot, StringComparison.Ordinal))
+            {
+                return fullPath;
+            }
+
+            return fullPath.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        }
+
+        private static void ValidateNoReparsePointsOrNonDirectories(string baseRoot, string candidate, string configuredLocation)
+        {
+            if (TryGetFileAttributes(baseRoot, out FileAttributes rootAttributes))
+            {
+                ValidateDirectorySegmentAttributes(rootAttributes, configuredLocation);
+            }
+            else
+            {
+                return;
+            }
+
+            if (candidate.Length <= baseRoot.Length)
+            {
+                return;
+            }
+
+            string rootWithSeparator = baseRoot.EndsWith(Path.DirectorySeparatorChar.ToString(), StringComparison.Ordinal)
+                ? baseRoot
+                : baseRoot + Path.DirectorySeparatorChar;
+
+            string relativePath = candidate.Substring(rootWithSeparator.Length);
+            string[] segments = relativePath.Split(
+                new[] { Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar },
+                StringSplitOptions.RemoveEmptyEntries);
+
+            string current = baseRoot;
+            foreach (string segment in segments)
+            {
+                current = Path.Combine(current, segment);
+                if (!TryGetFileAttributes(current, out FileAttributes attributes))
+                {
+                    break;
+                }
+
+                ValidateDirectorySegmentAttributes(attributes, configuredLocation);
+            }
+        }
+
+        private static void ValidateDirectorySegmentAttributes(FileAttributes attributes, string configuredLocation)
+        {
+            if ((attributes & FileAttributes.ReparsePoint) != 0)
+            {
+                throw new ArgumentException(
+                    $"The value '{configuredLocation}' for parameter '{ListenersOptions.AdbcFile.Location}' cannot traverse a symbolic link or reparse point.");
+            }
+
+            if ((attributes & FileAttributes.Directory) == 0)
+            {
+                throw new ArgumentException(
+                    $"The value '{configuredLocation}' for parameter '{ListenersOptions.AdbcFile.Location}' must refer to a directory.");
+            }
+        }
+
+        private static bool TryGetFileAttributes(string path, out FileAttributes attributes)
+        {
+            try
+            {
+                attributes = File.GetAttributes(path);
+                return true;
+            }
+            catch (FileNotFoundException)
+            {
+                attributes = default;
+                return false;
+            }
+            catch (DirectoryNotFoundException)
+            {
+                attributes = default;
+                return false;
+            }
         }
 
         public override IEnumerable<KeyValuePair<string, object?>>? GetActivitySourceTags(IReadOnlyDictionary<string, string> properties)
@@ -2371,7 +2773,19 @@ namespace AdbcDrivers.BigQuery
                         }
                         finally
                         {
-                            base.Dispose(disposing);
+                            try
+                            {
+                                s_activeTraceInstanceIds.TryRemove(_traceInstanceId, out _);
+                                if (!string.IsNullOrEmpty(_tracesLocation))
+                                {
+                                    TryPruneClosedConnectionTraceFiles(_tracesLocation!);
+                                    _tracesLocation = null;
+                                }
+                            }
+                            finally
+                            {
+                                base.Dispose(disposing);
+                            }
                         }
                     }
                 }
