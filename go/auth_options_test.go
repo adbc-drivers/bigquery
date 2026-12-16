@@ -66,7 +66,6 @@ func TestAccessTokenIsSentAsBearerToken(t *testing.T) {
 	ctx := context.Background()
 	seen := make(chan string, 1)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// The Storage Read client also connects here, but only the REST API has this prefix.
 		if strings.HasPrefix(r.URL.Path, "/bigquery/v2/") {
 			select {
 			case seen <- r.Header.Get("Authorization"):
@@ -79,7 +78,7 @@ func TestAccessTokenIsSentAsBearerToken(t *testing.T) {
 
 	cnxn, err := openWith(t, map[string]string{
 		OptionEndpoint:        srv.URL + "/bigquery/v2/",
-		OptionStorageEndpoint: srv.Listener.Addr().String(),
+		OptionStorageEndpoint: "127.0.0.1:1",
 		OptionAuthType:        OptionValueAuthTypeAccessToken,
 		OptionAuthAccessToken: "caller-token",
 	})
@@ -108,10 +107,6 @@ func TestAccessTokenStorageWriteIsRefusedBeforeIngestion(t *testing.T) {
 				ctx := context.Background()
 				requests := make(chan struct{}, 1)
 				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-					// The Storage Read client may send an HTTP/2 preface during connection setup.
-					if r.Method == "PRI" && r.RequestURI == "*" && r.Proto == "HTTP/2.0" {
-						return
-					}
 					select {
 					case requests <- struct{}{}:
 					default:
@@ -122,7 +117,7 @@ func TestAccessTokenStorageWriteIsRefusedBeforeIngestion(t *testing.T) {
 
 				cnxn, err := openWith(t, map[string]string{
 					OptionEndpoint:        srv.URL + "/bigquery/v2/",
-					OptionStorageEndpoint: srv.Listener.Addr().String(),
+					OptionStorageEndpoint: "127.0.0.1:1",
 					OptionAuthType:        OptionValueAuthTypeAccessToken,
 					OptionAuthAccessToken: "caller-token",
 				})

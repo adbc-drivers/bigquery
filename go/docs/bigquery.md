@@ -245,7 +245,7 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
 `bigquery.storage_endpoint`
 : **Type:** string. **Default:** (empty)
 
-  Override the location of the gRPC API endpoint for BigQuery Storage; this can be used to connect to an emulator instead. It should be a `host:port`.
+  Override the location of the gRPC API endpoint for BigQuery Storage; this can be used to connect to an emulator instead. It should be a `host:port`. Connections to this endpoint use TLS unless `bigquery.auth_type` is `anonymous`.
 
 `bigquery.user_agent`
 : **Type:** string. **Default:** (empty)

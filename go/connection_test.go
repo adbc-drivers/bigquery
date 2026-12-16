@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -37,6 +38,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/bigquery"
+	"cloud.google.com/go/bigquery/storage/apiv1/storagepb"
 	"github.com/adbc-drivers/driverbase-go/driverbase"
 	"github.com/adbc-drivers/driverbase-go/testutil"
 	"github.com/apache/arrow-adbc/go/adbc"
@@ -710,6 +712,56 @@ func TestStorageWriteBulkIngestPropagatesAuthOptions(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestStorageEndpointTransport(t *testing.T) {
+	saJSON := makeTestServiceAccountJSON(t)
+	adcFile := filepath.Join(t.TempDir(), "sa.json")
+	require.NoError(t, os.WriteFile(adcFile, []byte(saJSON), 0o600))
+	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcFile)
+
+	for _, tc := range []struct {
+		name, authType, credentials, accessToken, want string
+	}{
+		{"default_adc", "", "", "", "\x16\x03"}, // TLS handshake record
+		{"json_credential_string", OptionValueAuthTypeJSONCredentialString, saJSON, "", "\x16\x03"},
+		{"access_token", OptionValueAuthTypeAccessToken, "", "test-token", "\x16\x03"},
+		{"anonymous", OptionValueAuthTypeAnonymous, "", "", "PRI"}, // HTTP/2 connection preface
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			ln, err := net.ListenTCP("tcp", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			require.NoError(t, err)
+			defer func() { _ = ln.Close() }()
+
+			c := newTestConnection(tc.authType)
+			c.credentials = tc.credentials
+			c.accessToken = tc.accessToken
+			c.storageEndpoint = ln.Addr().String()
+			require.NoError(t, c.newClient(ctx))
+			defer testutil.CheckedCloseWithContext(t, c, ctx)
+
+			// Force a dial even if the SDK switches to lazy connections; nothing answers it.
+			rpcCtx, cancel := context.WithCancel(ctx)
+			readClient := c.client.StorageReadClient()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				_, _ = readClient.CreateReadSession(rpcCtx, &storagepb.CreateReadSessionRequest{})
+			}()
+			defer func() { cancel(); <-done }()
+
+			require.NoError(t, ln.SetDeadline(time.Now().Add(5*time.Second)))
+			conn, err := ln.Accept()
+			require.NoError(t, err)
+			defer func() { _ = conn.Close() }()
+			require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))
+			got := make([]byte, len(tc.want))
+			_, err = io.ReadFull(conn, got)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, string(got))
+		})
+	}
 }
 
 func TestStorageWriteUsesValidatedFileSnapshot(t *testing.T) {
