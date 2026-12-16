@@ -173,9 +173,11 @@ The BigQuery driver supports using the [Storage Write API](https://docs.cloud.go
   If using `json_credential_string` authentication, then this is the JSON blob containing the credentials. If using `json_credential_file`, then it is the path to the credentials file. Credential files must be regular files up to 1 MiB. This option is write-only and cannot be read back via `GetOption`.
 
 `bigquery.auth.credentials_type`
-: **Values:** `service_account`, `authorized_user`, `impersonated_service_account`, `external_account`. **Default:** (empty)
+: **Values:** `service_account`, `authorized_user`, `impersonated_service_account`, `external_account`. **Default:** `service_account`
 
-  If using `json_credential_string` or `json_credential_file` authentication, this is the type of the credentials contained within. If not specified, it will be detected.
+  If using `json_credential_string` or `json_credential_file` authentication, this is the expected `"type"` of the JSON credentials. The type is not detected automatically, and connecting fails if the `"type"` field in the JSON does not match, so set this option to use anything other than a service account key. It has no URI parameter; pass it as an option alongside the URI. For `impersonated_service_account`, the nested `source_credentials` must be `service_account` or `authorized_user`.
+
+  The driver checks only the credential type, not the URLs, `universe_domain`, or `credential_source` inside the JSON. Applications that accept connection options or credential files from external sources should limit which `bigquery.auth_type` and `bigquery.auth.credentials_type` values they allow (for example, not `json_credential_file` or `external_account`) and follow [Google Cloud's guidance on externally sourced credentials](https://cloud.google.com/docs/authentication/external/externally-sourced-credentials).
 
 `bigquery.auth.client_id`
 : **Type:** string. **Default:** (empty) **URI Parameter:** `AuthClientId`

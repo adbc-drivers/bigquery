@@ -178,8 +178,8 @@ func TestAccessTokenWithAnotherAuthTypeIsRefused(t *testing.T) {
 		"unset":                   {},
 		"auth_bigquery":           {OptionAuthType: OptionValueAuthTypeDefault},
 		"app_default_credentials": {OptionAuthType: OptionValueAuthTypeAppDefaultCredentials},
-		"json_credential_file":    {OptionAuthType: OptionValueAuthTypeJSONCredentialFile, OptionAuthCredentials: file},
-		"json_credential_string":  {OptionAuthType: OptionValueAuthTypeJSONCredentialString, OptionAuthCredentials: credentials},
+		"json_credential_file":    {OptionAuthType: OptionValueAuthTypeJSONCredentialFile, OptionAuthCredentialsType: "authorized_user", OptionAuthCredentials: file},
+		"json_credential_string":  {OptionAuthType: OptionValueAuthTypeJSONCredentialString, OptionAuthCredentialsType: "authorized_user", OptionAuthCredentials: credentials},
 		"user_authentication": {
 			OptionAuthType:         OptionValueAuthTypeUserAuthentication,
 			OptionAuthClientID:     "id",

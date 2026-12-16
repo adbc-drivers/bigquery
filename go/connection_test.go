@@ -581,7 +581,7 @@ func TestNewClientImpersonationForwardsBaseCredentials(t *testing.T) {
 		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", adcFile)
 
 		c := newTestConnection(OptionValueAuthTypeJSONCredentialString)
-		// Valid "type" so JSON type detection succeeds, but missing required SA
+		// Valid "type" so default service_account validation succeeds, but missing required SA
 		// fields so impersonate.CredentialsTokenSource's htransport.NewClient
 		// rejects it immediately if base authOptions were forwarded.
 		c.credentials = `{"type":"service_account"}`
@@ -985,6 +985,9 @@ func TestNewClientCredentialFileErrorsAndDebugLogs(t *testing.T) {
 	invalidJSONFile := filepath.Join(t.TempDir(), "invalid-json.json")
 	require.NoError(t, os.WriteFile(invalidJSONFile, []byte(`not-json`), 0o600))
 
+	externalAcctFile := filepath.Join(t.TempDir(), "external-account.json")
+	require.NoError(t, os.WriteFile(externalAcctFile, []byte(`{"type":"external_account"}`), 0o600))
+
 	oversizedFile := filepath.Join(t.TempDir(), "large-cred.json")
 	require.NoError(t, os.WriteFile(oversizedFile, bytes.Repeat([]byte("a"), maxCredentialSize+1), 0o600))
 
@@ -1000,7 +1003,7 @@ func TestNewClientCredentialFileErrorsAndDebugLogs(t *testing.T) {
 		forbidden       string
 	}{
 		{
-			name:        "empty file path with auto-detected credential type",
+			name:        "empty file path when credentials_type is unset",
 			authType:    OptionValueAuthTypeJSONCredentialFile,
 			credentials: "",
 			wantErrSubs: []string{"`bigquery.auth.credentials` parameter is empty"},
@@ -1020,7 +1023,7 @@ func TestNewClientCredentialFileErrorsAndDebugLogs(t *testing.T) {
 			wantErrSubs:     []string{"`bigquery.auth.credentials` parameter is empty"},
 		},
 		{
-			name:        "inline JSON with auto-detected credential type",
+			name:        "inline JSON when credentials_type is unset",
 			authType:    OptionValueAuthTypeJSONCredentialFile,
 			credentials: inlineJSON,
 			wantErrSubs: []string{"credential file path appears to be inline JSON"},
@@ -1098,10 +1101,31 @@ func TestNewClientCredentialFileErrorsAndDebugLogs(t *testing.T) {
 			forbidden:       "whitespace-cred.json",
 		},
 		{
-			name:        "invalid JSON file with auto-detected credential type",
+			name:        "invalid JSON file when credentials_type is unset",
 			authType:    OptionValueAuthTypeJSONCredentialFile,
 			credentials: invalidJSONFile,
-			wantErrSubs: []string{"failed to detect credential type from file", "invalid-json.json"},
+			wantErrSubs: []string{"invalid credential file", "invalid-json.json", "invalid credential JSON"},
+			forbidden:   "not-json",
+		},
+		{
+			name:            "malformed JSON string omits content",
+			authType:        OptionValueAuthTypeJSONCredentialString,
+			credentials:     "marker-inline-bad-json",
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"invalid credentials:", "invalid credential JSON"},
+			forbidden:       "marker-inline-bad-json",
+		},
+		{
+			name:        "external_account JSON file rejected when credentials_type is unset",
+			authType:    OptionValueAuthTypeJSONCredentialFile,
+			credentials: externalAcctFile,
+			wantErrSubs: []string{"invalid credential file", "external-account.json", `has type "external_account", expected "service_account"`, "bigquery.auth.credentials_type=external_account"},
+		},
+		{
+			name:        "impersonated_service_account JSON string rejected when credentials_type is unset",
+			authType:    OptionValueAuthTypeJSONCredentialString,
+			credentials: `{"type":"impersonated_service_account","source_credentials":{"type":"service_account"}}`,
+			wantErrSubs: []string{"invalid credentials:", `has type "impersonated_service_account", expected "service_account"`, "bigquery.auth.credentials_type=impersonated_service_account"},
 		},
 		{
 			name:            "oversized file with explicit credential type",
@@ -1137,6 +1161,7 @@ func TestNewClientCredentialFileErrorsAndDebugLogs(t *testing.T) {
 
 			err := c.newClient(context.Background())
 			requireStatus(t, err, adbc.StatusInvalidArgument)
+			require.Equal(t, tc.credentialsType, c.credentialsType)
 			for _, sub := range tc.wantErrSubs {
 				require.Contains(t, err.Error(), sub)
 			}
@@ -1184,6 +1209,24 @@ func TestNewClientCredentialFileErrorsAndDebugLogs(t *testing.T) {
 		require.Contains(t, logs, "Using JSON credential file")
 		require.Contains(t, logs, "valid-sa.json")
 		require.Contains(t, logs, "credentialType=service_account")
+	})
+
+	t.Run("explicit non-default credential types initialize client", func(t *testing.T) {
+		t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", filepath.Join(t.TempDir(), "nonexistent-adc.json"))
+
+		for credType, payload := range map[option.CredentialsType]string{
+			option.AuthorizedUser:             `{"type":"authorized_user","client_id":"id","client_secret":"secret","refresh_token":"refresh"}`,
+			option.ExternalAccount:            `{"type":"external_account","audience":"//iam.googleapis.com/projects/1/locations/global/workloadIdentityPools/p/providers/pr","subject_token_type":"urn:ietf:params:oauth:token-type:jwt","token_url":"https://sts.googleapis.com/v1/token","credential_source":{"file":"/tmp/token"}}`,
+			option.ImpersonatedServiceAccount: `{"type":"impersonated_service_account","service_account_impersonation_url":"https://iamcredentials.googleapis.com/v1/projects/-/serviceAccounts/target@test-project.iam.gserviceaccount.com:generateAccessToken","source_credentials":` + makeTestServiceAccountJSON(t) + `}`,
+		} {
+			t.Run(string(credType), func(t *testing.T) {
+				c := newTestConnection(OptionValueAuthTypeJSONCredentialString)
+				c.credentialsType = credType
+				c.credentials = payload
+				require.NoError(t, c.newClient(context.Background()))
+				testutil.CheckedClose(t, c.client)
+			})
+		}
 	})
 }
 
@@ -1240,4 +1283,63 @@ func TestReadCredentialFile(t *testing.T) {
 			t.Fatal("readCredentialFile blocked on a named pipe")
 		}
 	})
+}
+
+func TestValidateCredentialsJSON(t *testing.T) {
+	const (
+		sa  = option.ServiceAccount
+		au  = option.AuthorizedUser
+		imp = option.ImpersonatedServiceAccount
+		ext = option.ExternalAccount
+
+		unsupported       = "unsupported credential type in credential JSON"
+		unsupportedSource = "unsupported credential type in 'source_credentials'"
+	)
+	notDefault := func(typ option.CredentialsType) string {
+		return fmt.Sprintf(`credential JSON has type %q, expected "service_account" (set bigquery.auth.credentials_type=%s explicitly)`, typ, typ)
+	}
+	for _, tc := range []struct {
+		name     string
+		payload  string
+		expected option.CredentialsType
+		wantErr  string // empty: accepted
+	}{
+		{"sa_default", `{"type":"service_account"}`, "", ""},
+		{"sa_explicit", `{"type":"service_account"}`, sa, ""},
+		{"au_explicit", `{"type":"authorized_user"}`, au, ""},
+		{"ext_explicit", `{"type":"external_account"}`, ext, ""},
+		{"imp_sa_source", `{"type":"impersonated_service_account","source_credentials":{"type":"service_account"}}`, imp, ""},
+		{"imp_au_source", `{"type":"impersonated_service_account","source_credentials":{"type":"authorized_user"}}`, imp, ""},
+
+		{"malformed", `marker-not-json`, "", "invalid credential JSON"},
+		{"missing_type", `{}`, "", "missing 'type' field in credential JSON"},
+		{"unsupported_type", `{"type":"external_account_authorized_user"}`, "", unsupported},
+		{"sa_with_web", `{"type":"service_account","web":{"client_id":"cid"}}`, "", unsupported},
+		{"sa_with_installed", `{"type":"service_account","installed":{"client_id":"cid"}}`, "", unsupported},
+		{"mismatched_type", `{"type":"external_account"}`, sa, `credential JSON has type "external_account", expected "service_account"`},
+		{"repeated_type_key", `{"type":"service_account","TYPE":"external_account"}`, "", notDefault(ext)},
+		{"au_default", `{"type":"authorized_user"}`, "", notDefault(au)},
+		{"ext_default", `{"type":"external_account"}`, "", notDefault(ext)},
+		{"imp_default", `{"type":"impersonated_service_account","source_credentials":{"type":"service_account"}}`, "", notDefault(imp)},
+		{"imp_missing_source", `{"type":"impersonated_service_account"}`, imp, "missing 'source_credentials' field in credential JSON"},
+		{"imp_source_missing_type", `{"type":"impersonated_service_account","source_credentials":{}}`, imp, "missing 'type' field in 'source_credentials'"},
+		{"imp_ext_source", `{"type":"impersonated_service_account","source_credentials":{"type":"external_account"}}`, imp, unsupportedSource},
+		{"imp_nested_imp", `{"type":"impersonated_service_account","source_credentials":{"type":"impersonated_service_account","source_credentials":{"type":"service_account"}}}`, imp, unsupportedSource},
+		{"imp_unsupported_source", `{"type":"impersonated_service_account","source_credentials":{"type":"external_account_authorized_user"}}`, imp, unsupportedSource},
+		{"imp_source_with_web", `{"type":"impersonated_service_account","source_credentials":{"type":"service_account","web":{"client_id":"cid"}}}`, imp, unsupportedSource},
+		{"imp_source_with_installed", `{"type":"impersonated_service_account","source_credentials":{"type":"service_account","installed":{"client_id":"cid"}}}`, imp, unsupportedSource},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := validateCredentialsJSON([]byte(tc.payload), tc.expected)
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			if tc.expected == "" {
+				tc.expected = sa
+			}
+			require.Equal(t, tc.expected, got)
+		})
+	}
 }

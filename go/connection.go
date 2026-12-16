@@ -945,22 +945,12 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 				Msg:  fmt.Sprintf("[bq] failed to read credential file: %s", err.Error()),
 			}
 		}
-		detected, err := detectCredentialTypeFromJSON(data)
+		credType, err := validateCredentialsJSON(data, c.credentialsType)
 		if err != nil {
 			return adbc.Error{
 				Code: adbc.StatusInvalidArgument,
-				Msg:  fmt.Sprintf("[bq] failed to detect credential type from file %q: %s", c.credentials, err.Error()),
+				Msg:  fmt.Sprintf("[bq] invalid credential file %q: %s", c.credentials, err.Error()),
 			}
-		}
-		credType := c.credentialsType
-		if credType != "" && detected != credType {
-			return adbc.Error{
-				Code: adbc.StatusInvalidArgument,
-				Msg:  fmt.Sprintf("[bq] credential file %q has type %q, expected %q", c.credentials, detected, credType),
-			}
-		}
-		if credType == "" {
-			credType = detected
 		}
 		c.credentialsType = credType
 		c.Logger.Debug("Using JSON credential file", "file", c.credentials, "credentialType", string(credType))
@@ -972,22 +962,12 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 				Msg:  fmt.Sprintf("[bq] `%s` parameter is empty", OptionAuthCredentials),
 			}
 		}
-		detected, err := detectCredentialTypeFromJSON([]byte(c.credentials))
+		credType, err := validateCredentialsJSON([]byte(c.credentials), c.credentialsType)
 		if err != nil {
 			return adbc.Error{
 				Code: adbc.StatusInvalidArgument,
-				Msg:  fmt.Sprintf("[bq] failed to detect credential type from JSON: %s", err.Error()),
+				Msg:  fmt.Sprintf("[bq] invalid credentials: %s", err.Error()),
 			}
-		}
-		credType := c.credentialsType
-		if credType != "" && detected != credType {
-			return adbc.Error{
-				Code: adbc.StatusInvalidArgument,
-				Msg:  fmt.Sprintf("[bq] credential JSON has type %q, expected %q", detected, credType),
-			}
-		}
-		if credType == "" {
-			credType = detected
 		}
 		c.credentialsType = credType
 		c.Logger.Debug("Using JSON credential string", "credentialType", string(credType))
@@ -1631,17 +1611,67 @@ func readCredentialFile(filename string) ([]byte, error) {
 	return data, nil
 }
 
-func detectCredentialTypeFromJSON(data []byte) (option.CredentialsType, error) {
-	var f struct {
-		Type string `json:"type"`
+// credentialEnvelope holds the JSON fields that decide how the Google auth
+// libraries load a credential.
+type credentialEnvelope struct {
+	Type              string              `json:"type"`
+	Web               *json.RawMessage    `json:"web"`
+	Installed         *json.RawMessage    `json:"installed"`
+	SourceCredentials *credentialEnvelope `json:"source_credentials"`
+}
+
+func validateCredentialShape(cred *credentialEnvelope, isSource bool) (option.CredentialsType, error) {
+	scope := "credential JSON"
+	if isSource {
+		scope = "'source_credentials'"
 	}
-	if err := json.Unmarshal(data, &f); err != nil {
-		return "", fmt.Errorf("parse credential JSON: %w", err)
+	// A "web" or "installed" object marks an OAuth client file, which the Google
+	// auth libraries look for before "type" at the top level.
+	if cred.Web != nil || cred.Installed != nil {
+		return "", fmt.Errorf("unsupported credential type in %s", scope)
 	}
-	if f.Type == "" {
-		return "", fmt.Errorf("missing 'type' field in credential JSON")
+	if cred.Type == "" {
+		return "", fmt.Errorf("missing 'type' field in %s", scope)
 	}
-	return option.CredentialsType(f.Type), nil
+
+	credType := option.CredentialsType(cred.Type)
+	switch credType {
+	case option.ServiceAccount, option.AuthorizedUser:
+		return credType, nil
+	case option.ImpersonatedServiceAccount, option.ExternalAccount:
+		if !isSource {
+			return credType, nil
+		}
+	}
+	return "", fmt.Errorf("unsupported credential type in %s", scope)
+}
+
+func validateCredentialsJSON(data []byte, expectedType option.CredentialsType) (option.CredentialsType, error) {
+	var cred credentialEnvelope
+	if err := json.Unmarshal(data, &cred); err != nil {
+		return "", errors.New("invalid credential JSON")
+	}
+
+	credType, err := validateCredentialShape(&cred, false)
+	if err != nil {
+		return "", err
+	}
+	if expectedType == "" {
+		if credType != option.ServiceAccount {
+			return "", fmt.Errorf("credential JSON has type %q, expected %q (set %s=%s explicitly)", credType, option.ServiceAccount, OptionAuthCredentialsType, credType)
+		}
+	} else if credType != expectedType {
+		return "", fmt.Errorf("credential JSON has type %q, expected %q", credType, expectedType)
+	}
+	if credType == option.ImpersonatedServiceAccount {
+		if cred.SourceCredentials == nil {
+			return "", errors.New("missing 'source_credentials' field in credential JSON")
+		}
+		if _, err := validateCredentialShape(cred.SourceCredentials, true); err != nil {
+			return "", err
+		}
+	}
+	return credType, nil
 }
 
 func canonicalTableType(kind string) string {
