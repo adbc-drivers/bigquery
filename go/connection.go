@@ -30,6 +30,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"net/http"
 	"net/url"
@@ -38,6 +39,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"cloud.google.com/go/bigquery"
@@ -1588,13 +1590,38 @@ func (c *connectionImpl) getAccessToken() (*bigQueryTokenResponse, error) {
 	return &tokenResponse, nil
 }
 
+const maxCredentialSize = 1 << 20 // 1 MiB
+
+// credentialFileError drops the path from an *os.PathError, keeping the OS diagnostic.
+func credentialFileError(err error) error {
+	if pathErr, ok := errors.AsType[*os.PathError](err); ok {
+		return pathErr.Err
+	}
+	return err
+}
+
 func readCredentialFile(filename string) ([]byte, error) {
-	data, err := os.ReadFile(filename)
+	// O_NONBLOCK keeps the open from blocking on a FIFO before the file type is checked.
+	f, err := os.OpenFile(filename, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
-		if pathErr, ok := errors.AsType[*os.PathError](err); ok {
-			return nil, pathErr.Err
-		}
-		return nil, err
+		return nil, credentialFileError(err)
+	}
+	defer func() { _ = f.Close() }()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, credentialFileError(err)
+	}
+	// Not !IsRegular(): Windows reports reparse-point-backed regular files as fs.ModeIrregular.
+	if info.Mode()&(fs.ModeDir|fs.ModeNamedPipe|fs.ModeSocket|fs.ModeDevice) != 0 {
+		return nil, errors.New("credential file must be a regular file")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxCredentialSize+1))
+	if err != nil {
+		return nil, credentialFileError(err)
+	}
+	if len(data) > maxCredentialSize {
+		return nil, fmt.Errorf("credential file exceeds maximum size of %d bytes", maxCredentialSize)
 	}
 	// google.golang.org/api treats an empty byte slice in WithAuthCredentialsJSON
 	// as unset and falls back to ADC, so reject empty or whitespace-only files here.
