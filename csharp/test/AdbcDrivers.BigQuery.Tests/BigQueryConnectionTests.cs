@@ -795,6 +795,7 @@ namespace AdbcDrivers.BigQuery.Tests
 
         [Theory]
         [InlineData(null, null, false)]
+        [InlineData(null, "s3nsapis.fr", false)]
         [InlineData("https://oauth2.googleapis.com/token", null, false)]
         [InlineData("https://accounts.google.com/o/oauth2/token", null, false)]
         [InlineData("https://oauth2.s3nsapis.fr/token", "s3nsapis.fr", false)]

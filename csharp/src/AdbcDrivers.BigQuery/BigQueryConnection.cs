@@ -875,7 +875,7 @@ namespace AdbcDrivers.BigQuery
 
             ValidateServiceAccountTokenUri(parameters.TokenUri, EffectiveUniverseDomain, AllowUnknownUniverseDomain);
 
-            return GoogleCredential.FromJsonParameters(parameters);
+            return CredentialFactory.FromJsonParameters<ServiceAccountCredential>(parameters).ToGoogleCredential();
         }
 
         internal static void ValidateServiceAccountTokenUri(
