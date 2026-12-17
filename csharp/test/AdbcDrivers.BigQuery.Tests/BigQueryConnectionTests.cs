@@ -27,6 +27,9 @@ using System.Security.Cryptography;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+#if NET8_0_OR_GREATER
+using AdbcDrivers.BigQuery.MockServer;
+#endif
 using Apache.Arrow.Adbc;
 using Apache.Arrow.Adbc.Telemetry.Traces.Listeners;
 using Apache.Arrow.Adbc.Tracing;
@@ -795,6 +798,7 @@ namespace AdbcDrivers.BigQuery.Tests
 
         [Theory]
         [InlineData(null, null, false)]
+        [InlineData(null, "s3nsapis.fr", false)]
         [InlineData("https://oauth2.googleapis.com/token", null, false)]
         [InlineData("https://accounts.google.com/o/oauth2/token", null, false)]
         [InlineData("https://oauth2.s3nsapis.fr/token", "s3nsapis.fr", false)]
@@ -862,6 +866,10 @@ namespace AdbcDrivers.BigQuery.Tests
         [InlineData(BigQueryParameters.MaximumRetryAttempts, "abc")]
         [InlineData(BigQueryParameters.ProxyPort, "not-a-port")]
         [InlineData(BigQueryParameters.UniverseDomain, "untrusted.example.com")]
+        [InlineData(ListenersOptions.AdbcFile.MaxTraceFiles, "0")]
+        [InlineData(ListenersOptions.AdbcFile.MaxTraceFileSizeKb, "10241")]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "attacker.example.com:8080")]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, "127.0.0.1:8081")]
         public void Constructor_WhenValidationFails_DisposesBaseActivitySourceAndSkipsFileListener(string paramKey, string invalidValue)
         {
             string traceDir = Path.Combine(Path.GetTempPath(), "adbc-bq-dispose-test-" + Guid.NewGuid().ToString("N"));
@@ -1525,6 +1533,754 @@ namespace AdbcDrivers.BigQuery.Tests
             Assert.Null(handler.CapturedRequests[1].QuotaProject);
             Assert.Equal("Bearer no-billing-token", handler.CapturedRequests[2].Authorization);
             Assert.Null(handler.CapturedRequests[2].QuotaProject);
+        }
+
+        #endregion
+
+        #region File Tracing Validation Tests
+
+        [Fact]
+        public void Constructor_ExternalAdbcFileLocation_ThrowsAndDoesNotCreateDirectory()
+        {
+            string externalDir = Path.Combine(Path.GetTempPath(), "adbc-bq-external-" + Guid.NewGuid().ToString("N"));
+            var props = CreateBaseProperties();
+            props[ListenersOptions.Exporter] = ListenersOptions.Exporters.AdbcFile;
+            props[ListenersOptions.AdbcFile.Location] = externalDir;
+
+            try
+            {
+                ArgumentException ex = Assert.Throws<ArgumentException>(() => new BigQueryConnection(props));
+                Assert.Contains(ListenersOptions.AdbcFile.Location, ex.Message);
+                Assert.False(Directory.Exists(externalDir));
+            }
+            finally
+            {
+                if (Directory.Exists(externalDir))
+                {
+                    Directory.Delete(externalDir, recursive: true);
+                }
+            }
+        }
+
+        [Theory]
+        [InlineData("   ")]
+        [InlineData("..")]
+        [InlineData("../escape")]
+        [InlineData("sub/../../escape")]
+        [InlineData("../Traces/child")]
+        [InlineData("child/../other")]
+        [InlineData("child/..")]
+        [InlineData("..\\Traces\\child")]
+        [InlineData("child\\..\\other")]
+        [InlineData("sub\0evil")]
+        public void Constructor_InvalidOrTraversingAdbcFileLocation_ThrowsArgumentException(string invalidLocation)
+        {
+            var props = CreateBaseProperties();
+            props[ListenersOptions.Exporter] = ListenersOptions.Exporters.AdbcFile;
+            props[ListenersOptions.AdbcFile.Location] = invalidLocation;
+
+            ArgumentException ex = Assert.Throws<ArgumentException>(() => new BigQueryConnection(props));
+            Assert.Contains(ListenersOptions.AdbcFile.Location, ex.Message);
+        }
+
+        [Fact]
+        public void ResolveValidatedTracesLocation_RootedParentTraversalLandingInsideRoot_ThrowsArgumentException()
+        {
+            string defaultRoot = BigQueryConnection.GetDefaultTracesLocation();
+            string rootedParentAndBack = Path.Combine(defaultRoot, "..", Path.GetFileName(defaultRoot), "child");
+            string rootedChildParentSibling = Path.Combine(defaultRoot, "child", "..", "other");
+
+            ArgumentException ex1 = Assert.Throws<ArgumentException>(
+                () => BigQueryConnection.ResolveValidatedTracesLocation(rootedParentAndBack, defaultRoot));
+            Assert.Contains(ListenersOptions.AdbcFile.Location, ex1.Message);
+
+            ArgumentException ex2 = Assert.Throws<ArgumentException>(
+                () => BigQueryConnection.ResolveValidatedTracesLocation(rootedChildParentSibling, defaultRoot));
+            Assert.Contains(ListenersOptions.AdbcFile.Location, ex2.Message);
+
+            // Folder names that merely contain ".." (not a ".." path segment) remain valid.
+            string expectedDotPairDir = Path.Combine(defaultRoot, "v1..v2");
+            Assert.Equal(expectedDotPairDir, BigQueryConnection.ResolveValidatedTracesLocation("v1..v2", defaultRoot));
+        }
+
+        [Fact]
+        public void Constructor_SiblingPrefixAdbcFileLocation_ThrowsArgumentException()
+        {
+            string siblingDir = BigQueryConnection.GetDefaultTracesLocation() + "-evil-" + Guid.NewGuid().ToString("N");
+            var props = CreateBaseProperties();
+            props[ListenersOptions.Exporter] = ListenersOptions.Exporters.AdbcFile;
+            props[ListenersOptions.AdbcFile.Location] = siblingDir;
+
+            try
+            {
+                ArgumentException ex = Assert.Throws<ArgumentException>(() => new BigQueryConnection(props));
+                Assert.Contains(ListenersOptions.AdbcFile.Location, ex.Message);
+                Assert.False(Directory.Exists(siblingDir));
+            }
+            finally
+            {
+                if (Directory.Exists(siblingDir))
+                {
+                    Directory.Delete(siblingDir, recursive: true);
+                }
+            }
+        }
+
+        [Fact]
+        public void Constructor_ValidAdbcFileSubdirectoryLocations_Succeed()
+        {
+            string defaultRoot = BigQueryConnection.GetDefaultTracesLocation();
+            string relativeSubdir = "adbc-bq-rel-" + Guid.NewGuid().ToString("N");
+            string nestedRelativeSubdir = Path.Combine(relativeSubdir, "nested");
+            string absoluteSubdir = Path.Combine(defaultRoot, "adbc-bq-abs-" + Guid.NewGuid().ToString("N"));
+            string relativeFullPath = Path.Combine(defaultRoot, relativeSubdir);
+
+            try
+            {
+                var relProps = CreateBaseProperties();
+                relProps[ListenersOptions.Exporter] = ListenersOptions.Exporters.AdbcFile;
+                relProps[ListenersOptions.AdbcFile.Location] = nestedRelativeSubdir;
+                using (var conn = new BigQueryConnection(relProps))
+                {
+                    Assert.True(Directory.Exists(Path.Combine(defaultRoot, nestedRelativeSubdir)));
+                }
+
+                var absProps = CreateBaseProperties();
+                absProps[ListenersOptions.Exporter] = ListenersOptions.Exporters.AdbcFile;
+                absProps[ListenersOptions.AdbcFile.Location] = absoluteSubdir;
+                using (var conn = new BigQueryConnection(absProps))
+                {
+                    Assert.True(Directory.Exists(absoluteSubdir));
+                }
+
+                // Exact default root is also accepted.
+                Assert.Equal(defaultRoot, BigQueryConnection.ResolveValidatedTracesLocation(defaultRoot));
+            }
+            finally
+            {
+                if (Directory.Exists(relativeFullPath))
+                {
+                    Directory.Delete(relativeFullPath, recursive: true);
+                }
+
+                if (Directory.Exists(absoluteSubdir))
+                {
+                    Directory.Delete(absoluteSubdir, recursive: true);
+                }
+            }
+        }
+
+        [Fact]
+        public void ResolveValidatedTracesLocation_RegularFileInPath_ThrowsArgumentException()
+        {
+            string tempRoot = Path.Combine(Path.GetTempPath(), "adbc-bq-traces-root-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(tempRoot);
+            string regularFile = Path.Combine(tempRoot, "not-a-directory");
+            File.WriteAllText(regularFile, "content");
+
+            try
+            {
+                ArgumentException directEx = Assert.Throws<ArgumentException>(
+                    () => BigQueryConnection.ResolveValidatedTracesLocation(regularFile, tempRoot));
+                Assert.Contains(ListenersOptions.AdbcFile.Location, directEx.Message);
+
+                ArgumentException childEx = Assert.Throws<ArgumentException>(
+                    () => BigQueryConnection.ResolveValidatedTracesLocation(Path.Combine("not-a-directory", "child"), tempRoot));
+                Assert.Contains(ListenersOptions.AdbcFile.Location, childEx.Message);
+            }
+            finally
+            {
+                if (Directory.Exists(tempRoot))
+                {
+                    Directory.Delete(tempRoot, recursive: true);
+                }
+            }
+        }
+
+#if NET8_0_OR_GREATER
+        [Fact]
+        public void ResolveValidatedTracesLocation_SymbolicLink_ThrowsArgumentException()
+        {
+            string tempBase = Path.Combine(Path.GetTempPath(), "adbc-bq-symlink-test-" + Guid.NewGuid().ToString("N"));
+            string tracesRoot = Path.Combine(tempBase, "Traces");
+            string externalTarget = Path.Combine(tempBase, "external-target");
+            string nonexistentTarget = Path.Combine(tempBase, "nonexistent-target");
+            Directory.CreateDirectory(tracesRoot);
+            Directory.CreateDirectory(externalTarget);
+
+            string liveLink = Path.Combine(tracesRoot, "live-link");
+            string danglingLink = Path.Combine(tracesRoot, "dangling-link");
+            string rootLink = Path.Combine(tempBase, "root-link");
+
+            try
+            {
+                try
+                {
+                    Directory.CreateSymbolicLink(liveLink, externalTarget);
+                    Directory.CreateSymbolicLink(danglingLink, nonexistentTarget);
+                    Directory.CreateSymbolicLink(rootLink, externalTarget);
+                }
+                catch (Exception ex) when (ex is UnauthorizedAccessException || ex is IOException)
+                {
+                    // Skip on Windows environments without symlink creation privileges.
+                    return;
+                }
+
+                // Direct symlink under traces root
+                ArgumentException liveEx = Assert.Throws<ArgumentException>(
+                    () => BigQueryConnection.ResolveValidatedTracesLocation(liveLink, tracesRoot));
+                Assert.Contains("symbolic link", liveEx.Message);
+
+                // Descendant path through an intermediate symlink
+                ArgumentException nestedEx = Assert.Throws<ArgumentException>(
+                    () => BigQueryConnection.ResolveValidatedTracesLocation(Path.Combine("live-link", "child"), tracesRoot));
+                Assert.Contains("symbolic link", nestedEx.Message);
+
+                // Dangling symlink under traces root
+                ArgumentException danglingEx = Assert.Throws<ArgumentException>(
+                    () => BigQueryConnection.ResolveValidatedTracesLocation(danglingLink, tracesRoot));
+                Assert.Contains("symbolic link", danglingEx.Message);
+
+                // Default root itself replaced by a symlink
+                ArgumentException rootEx = Assert.Throws<ArgumentException>(
+                    () => BigQueryConnection.ResolveValidatedTracesLocation(null, rootLink));
+                Assert.Contains("symbolic link", rootEx.Message);
+            }
+            finally
+            {
+                if (Directory.Exists(tempBase))
+                {
+                    Directory.Delete(tempBase, recursive: true);
+                }
+            }
+        }
+#endif
+
+        [Theory]
+        [InlineData("0")]
+        [InlineData("-1")]
+        [InlineData("abc")]
+        [InlineData("   ")]
+        [InlineData("10241")]
+        [InlineData("9223372036854775807")]
+        public void Constructor_InvalidMaxTraceFileSizeKb_ThrowsArgumentException(string invalidSizeKb)
+        {
+            var props = CreateBaseProperties();
+            props[ListenersOptions.AdbcFile.MaxTraceFileSizeKb] = invalidSizeKb;
+
+            ArgumentException ex = Assert.Throws<ArgumentException>(() => new BigQueryConnection(props));
+            Assert.Contains(ListenersOptions.AdbcFile.MaxTraceFileSizeKb, ex.Message);
+        }
+
+        [Theory]
+        [InlineData("0")]
+        [InlineData("-1")]
+        [InlineData("abc")]
+        [InlineData("   ")]
+        [InlineData("1000")]
+        [InlineData("2147483647")]
+        public void Constructor_InvalidMaxTraceFiles_ThrowsArgumentException(string invalidMaxFiles)
+        {
+            var props = CreateBaseProperties();
+            props[ListenersOptions.AdbcFile.MaxTraceFiles] = invalidMaxFiles;
+
+            ArgumentException ex = Assert.Throws<ArgumentException>(() => new BigQueryConnection(props));
+            Assert.Contains(ListenersOptions.AdbcFile.MaxTraceFiles, ex.Message);
+        }
+
+        [Theory]
+        [InlineData("", "")]
+        [InlineData("1", "1")]
+        [InlineData("1024", "10")]
+        [InlineData("10240", "999")]
+        public void Constructor_ValidTraceFileBounds_Succeed(string sizeKb, string maxFiles)
+        {
+            var props = CreateBaseProperties();
+            props[ListenersOptions.AdbcFile.MaxTraceFileSizeKb] = sizeKb;
+            props[ListenersOptions.AdbcFile.MaxTraceFiles] = maxFiles;
+
+            using var connection = new BigQueryConnection(props);
+            Assert.NotNull(connection);
+        }
+
+        [Fact]
+        public void AdbcFileExporter_RotationIsScopedPerConnection_DoesNotDeleteOtherConnectionsFiles()
+        {
+            string defaultRoot = BigQueryConnection.GetDefaultTracesLocation();
+            string subfolder = "adbc-bq-rotation-" + Guid.NewGuid().ToString("N");
+            string traceDir = Path.Combine(defaultRoot, subfolder);
+            Directory.CreateDirectory(traceDir);
+
+            // Pre-existing trace file matching the legacy un-scoped filename pattern.
+            string legacySiblingFile = Path.Combine(traceDir, $"{BigQueryUtils.BigQueryAssemblyName}-trace-2020-01-01-00-00-00-000000-1.log");
+            File.WriteAllText(legacySiblingFile, "legacy trace");
+
+            try
+            {
+                string connAFile;
+                var propsA = new Dictionary<string, string>
+                {
+                    [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                    [BigQueryParameters.ProjectId] = "test-project",
+                    [ListenersOptions.Exporter] = ListenersOptions.Exporters.AdbcFile,
+                    [ListenersOptions.AdbcFile.Location] = subfolder,
+                    [ListenersOptions.AdbcFile.MaxTraceFiles] = "5",
+                };
+
+                using (var connA = new BigQueryConnection(propsA))
+                {
+                    connA.Open();
+                }
+
+                string[] filesAfterA = Directory.GetFiles(traceDir, $"{BigQueryUtils.BigQueryAssemblyName}-*.log");
+                connAFile = Assert.Single(filesAfterA, f => !string.Equals(f, legacySiblingFile, StringComparison.Ordinal));
+                Assert.True(new FileInfo(connAFile).Length > 0);
+
+                // Second connection in the same directory with maxtracefiles=1 triggers TryRemoveOlderFiles() on first write.
+                var propsB = new Dictionary<string, string>
+                {
+                    [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                    [BigQueryParameters.ProjectId] = "test-project",
+                    [ListenersOptions.Exporter] = ListenersOptions.Exporters.AdbcFile,
+                    [ListenersOptions.AdbcFile.Location] = subfolder,
+                    [ListenersOptions.AdbcFile.MaxTraceFileSizeKb] = "1",
+                    [ListenersOptions.AdbcFile.MaxTraceFiles] = "1",
+                };
+
+                using (var connB = new BigQueryConnection(propsB))
+                {
+                    connB.Open();
+                    connB.Open();
+                }
+
+                // Connection A's trace file and the legacy sibling file must remain intact.
+                Assert.True(File.Exists(connAFile), "Connection B rotated away Connection A's trace file.");
+                Assert.True(File.Exists(legacySiblingFile), "Connection B rotated away a legacy trace file.");
+
+                string[] filesAfterB = Directory.GetFiles(traceDir, $"{BigQueryUtils.BigQueryAssemblyName}-*.log");
+                string[] connBFiles = filesAfterB
+                    .Where(f => !string.Equals(f, connAFile, StringComparison.Ordinal) &&
+                                !string.Equals(f, legacySiblingFile, StringComparison.Ordinal))
+                    .ToArray();
+                Assert.NotEmpty(connBFiles);
+            }
+            finally
+            {
+                if (Directory.Exists(traceDir))
+                {
+                    Directory.Delete(traceDir, recursive: true);
+                }
+            }
+        }
+
+        [Fact]
+        public void PruneClosedConnectionTraceFiles_BoundsClosedFilesWhilePreservingActiveWritersAndUnrelatedFiles()
+        {
+            string defaultRoot = BigQueryConnection.GetDefaultTracesLocation();
+            string subfolder = "adbc-bq-prune-" + Guid.NewGuid().ToString("N");
+            string traceDir = Path.Combine(defaultRoot, subfolder);
+            Directory.CreateDirectory(traceDir);
+
+            string legacyFile = Path.Combine(traceDir, $"{BigQueryUtils.BigQueryAssemblyName}-trace-2020-01-01-00-00-00-000000-1.log");
+            File.WriteAllText(legacyFile, "legacy");
+
+            int currentPid = Process.GetCurrentProcess().Id;
+            // Pick a PID that is not running on the host (int.MaxValue is never an active PID on Linux or Windows).
+            const int deadPid = int.MaxValue;
+
+            DateTime baseTime = new DateTime(2025, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            string closedDeadPidOldest = Path.Combine(traceDir, $"{BigQueryUtils.BigQueryAssemblyName}-{Guid.NewGuid():N}-trace-2025-01-01-00-00-01-000000-{deadPid}.log");
+            string closedOld = Path.Combine(traceDir, $"{BigQueryUtils.BigQueryAssemblyName}-{Guid.NewGuid():N}-trace-2025-01-01-00-00-02-000000-{currentPid}.log");
+            string closedMid = Path.Combine(traceDir, $"{BigQueryUtils.BigQueryAssemblyName}-{Guid.NewGuid():N}-trace-2025-01-01-00-00-03-000000-{currentPid}.log");
+            string closedNewest = Path.Combine(traceDir, $"{BigQueryUtils.BigQueryAssemblyName}-{Guid.NewGuid():N}-trace-2025-01-01-00-00-04-000000-{currentPid}.log");
+
+            File.WriteAllText(closedDeadPidOldest, "old-dead");
+            File.SetLastWriteTimeUtc(closedDeadPidOldest, baseTime.AddMinutes(1));
+            File.WriteAllText(closedOld, "old");
+            File.SetLastWriteTimeUtc(closedOld, baseTime.AddMinutes(2));
+            File.WriteAllText(closedMid, "mid");
+            File.SetLastWriteTimeUtc(closedMid, baseTime.AddMinutes(3));
+            File.WriteAllText(closedNewest, "new");
+            File.SetLastWriteTimeUtc(closedNewest, baseTime.AddMinutes(4));
+
+            try
+            {
+                var activeProps = new Dictionary<string, string>
+                {
+                    [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                    [BigQueryParameters.ProjectId] = "test-project",
+                    [ListenersOptions.Exporter] = ListenersOptions.Exporters.AdbcFile,
+                    [ListenersOptions.AdbcFile.Location] = subfolder,
+                };
+
+                string activeFile;
+                using (var activeConn = new BigQueryConnection(activeProps))
+                {
+                    FieldInfo? instanceIdField = typeof(BigQueryConnection).GetField("_traceInstanceId", BindingFlags.NonPublic | BindingFlags.Instance);
+                    string activeInstanceId = (string)instanceIdField!.GetValue(activeConn)!;
+
+                    // Create an older timestamped file owned by the active connection to prove active files
+                    // are protected regardless of age.
+                    activeFile = Path.Combine(traceDir, $"{BigQueryUtils.BigQueryAssemblyName}-{activeInstanceId}-trace-2024-12-31-23-59-59-000000-{currentPid}.log");
+                    File.WriteAllText(activeFile, "active-writer");
+                    File.SetLastWriteTimeUtc(activeFile, baseTime.AddMinutes(-10));
+
+                    BigQueryConnection.PruneClosedConnectionTraceFiles(traceDir, maxRetainedFiles: 2);
+
+                    Assert.True(File.Exists(activeFile), "Active connection's trace file must never be pruned.");
+                    Assert.True(File.Exists(legacyFile), "Unrelated/legacy trace file must never be pruned.");
+                    Assert.True(File.Exists(closedNewest));
+                    Assert.True(File.Exists(closedMid));
+                    Assert.False(File.Exists(closedOld));
+                    Assert.False(File.Exists(closedDeadPidOldest));
+                }
+
+                // Once activeConn is disposed, its files become eligible for bounded closed-connection retention.
+                BigQueryConnection.PruneClosedConnectionTraceFiles(traceDir, maxRetainedFiles: 1);
+
+                Assert.False(File.Exists(activeFile), "Disposed connection's oldest file should be pruned once inactive.");
+                Assert.False(File.Exists(closedMid));
+                Assert.True(File.Exists(closedNewest));
+                Assert.True(File.Exists(legacyFile));
+            }
+            finally
+            {
+                if (Directory.Exists(traceDir))
+                {
+                    Directory.Delete(traceDir, recursive: true);
+                }
+            }
+        }
+
+        [Fact]
+        public void IsSafeToTrace_DisabledByDefaultEvenWhenAdbcFileActive_EnabledOnlyByHostEnvVar()
+        {
+            string? originalValue = Environment.GetEnvironmentVariable(BigQueryConstants.TraceQueryTextEnvironmentVariable);
+            string subfolder = "adbc-bq-query-text-" + Guid.NewGuid().ToString("N");
+            string traceDir = Path.Combine(BigQueryConnection.GetDefaultTracesLocation(), subfolder);
+
+            try
+            {
+                Environment.SetEnvironmentVariable(BigQueryConstants.TraceQueryTextEnvironmentVariable, null);
+
+                var props = CreateBaseProperties();
+                props[ListenersOptions.Exporter] = ListenersOptions.Exporters.AdbcFile;
+                props[ListenersOptions.AdbcFile.Location] = subfolder;
+
+                using var connection = new BigQueryConnection(props);
+
+                Assert.False(connection.IsSafeToTrace);
+
+                foreach (string nonTrueValue in new[] { "", "false", "FALSE", "0", "1", "yes", "invalid" })
+                {
+                    Environment.SetEnvironmentVariable(BigQueryConstants.TraceQueryTextEnvironmentVariable, nonTrueValue);
+                    Assert.False(connection.IsSafeToTrace);
+                }
+
+                Environment.SetEnvironmentVariable(BigQueryConstants.TraceQueryTextEnvironmentVariable, "true");
+                Assert.True(connection.IsSafeToTrace);
+
+                Environment.SetEnvironmentVariable(BigQueryConstants.TraceQueryTextEnvironmentVariable, "TRUE");
+                Assert.True(connection.IsSafeToTrace);
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable(BigQueryConstants.TraceQueryTextEnvironmentVariable, originalValue);
+                if (Directory.Exists(traceDir))
+                {
+                    Directory.Delete(traceDir, recursive: true);
+                }
+            }
+        }
+
+#if NET8_0_OR_GREATER
+        [Theory]
+        [InlineData(null, false)]
+        [InlineData("false", false)]
+        [InlineData("true", true)]
+        public void ExecuteQuery_WithAdbcFileExporter_OnlyTagsDbQueryTextWhenHostEnvVarEnabled(string? envValue, bool expectQueryText)
+        {
+            string? originalValue = Environment.GetEnvironmentVariable(BigQueryConstants.TraceQueryTextEnvironmentVariable);
+            string subfolder = "adbc-bq-mock-query-text-" + Guid.NewGuid().ToString("N");
+            string traceDir = Path.Combine(BigQueryConnection.GetDefaultTracesLocation(), subfolder);
+            const string sql = "SELECT 'sensitive-literal-value' AS secret_col";
+
+            try
+            {
+                Environment.SetEnvironmentVariable(BigQueryConstants.TraceQueryTextEnvironmentVariable, envValue);
+
+                using var server = new BigQueryMockServer();
+                using var driver = new BigQueryDriver();
+                using AdbcDatabase database = driver.Open(new Dictionary<string, string>
+                {
+                    [BigQueryParameters.ProjectId] = "mock-project",
+                    [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                    [BigQueryParameters.TestRestEndpoint] = server.RestEndpoint,
+                    [BigQueryParameters.TestStorageEndpoint] = server.GrpcEndpoint,
+                    [ListenersOptions.Exporter] = ListenersOptions.Exporters.AdbcFile,
+                    [ListenersOptions.AdbcFile.Location] = subfolder,
+                });
+
+                using var connection = (BigQueryConnection)database.Connect(null);
+                ActivitySource source = ((IActivityTracer)connection).Trace.ActivitySource;
+                var captureLock = new object();
+                var capturedTags = new List<KeyValuePair<string, object?>>();
+                int capturedActivityCount = 0;
+
+                using var listener = new ActivityListener
+                {
+                    ShouldListenTo = s => ReferenceEquals(s, source),
+                    Sample = (ref ActivityCreationOptions<ActivityContext> _) => ActivitySamplingResult.AllDataAndRecorded,
+                    ActivityStopped = activity =>
+                    {
+                        lock (captureLock)
+                        {
+                            capturedActivityCount++;
+                            foreach (KeyValuePair<string, object?> tag in activity.TagObjects)
+                            {
+                                capturedTags.Add(tag);
+                            }
+                        }
+                    },
+                };
+                ActivitySource.AddActivityListener(listener);
+
+                using AdbcStatement statement = connection.CreateStatement();
+                statement.SqlQuery = sql;
+                statement.ExecuteQuery().Stream?.Dispose();
+
+                Assert.True(capturedActivityCount > 0);
+                if (expectQueryText)
+                {
+                    Assert.Contains(capturedTags, t =>
+                        t.Key == SemanticConventions.Db.Query.Text &&
+                        string.Equals(t.Value?.ToString(), sql, StringComparison.Ordinal));
+                }
+                else
+                {
+                    Assert.DoesNotContain(capturedTags, t => t.Key == SemanticConventions.Db.Query.Text);
+                    Assert.DoesNotContain(capturedTags, t => t.Value?.ToString()?.Contains("sensitive-literal-value") == true);
+                }
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable(BigQueryConstants.TraceQueryTextEnvironmentVariable, originalValue);
+                if (Directory.Exists(traceDir))
+                {
+                    Directory.Delete(traceDir, recursive: true);
+                }
+            }
+        }
+#endif
+
+        #endregion
+
+        #region Test Endpoint Validation Tests
+
+        [Theory]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "127.0.0.1:8080")]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "127.0.0.1")]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "127.0.0.2:9090")]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "localhost:8080")]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "LOCALHOST:80")]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "localhost")]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "[::1]:8080")]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "[::1]")]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, "127.0.0.1:8081")]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, "127.0.0.1")]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, "localhost:8081")]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, "[::1]:8081")]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, "[::1]")]
+        public void Constructor_ValidLoopbackTestEndpointWithMockAuth_Succeeds(string parameterName, string endpoint)
+        {
+            var props = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "test-project",
+                [parameterName] = endpoint,
+            };
+
+            using var connection = new BigQueryConnection(props);
+
+            if (parameterName == BigQueryParameters.TestRestEndpoint)
+            {
+                Assert.Equal(endpoint, connection.TestRestEndpoint);
+                Assert.Null(connection.TestStorageEndpoint);
+            }
+            else
+            {
+                Assert.Equal(endpoint, connection.TestStorageEndpoint);
+                Assert.Null(connection.TestRestEndpoint);
+            }
+        }
+
+        [Fact]
+        public void Constructor_ValidLoopbackTestEndpointsWithUppercaseMockAuth_Succeeds()
+        {
+            var props = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = "MOCK",
+                [BigQueryParameters.ProjectId] = "test-project",
+                [BigQueryParameters.TestRestEndpoint] = "127.0.0.1:8080",
+                [BigQueryParameters.TestStorageEndpoint] = "localhost:8081",
+            };
+
+            using var connection = new BigQueryConnection(props);
+
+            Assert.Equal("127.0.0.1:8080", connection.TestRestEndpoint);
+            Assert.Equal("localhost:8081", connection.TestStorageEndpoint);
+        }
+
+        [Theory]
+        [InlineData(BigQueryParameters.TestRestEndpoint)]
+        [InlineData(BigQueryParameters.TestStorageEndpoint)]
+        public void Constructor_EmptyTestEndpoint_TreatedAsUnset(string parameterName)
+        {
+            var props = CreateBaseProperties();
+            props[parameterName] = string.Empty;
+
+            using var connection = new BigQueryConnection(props);
+
+            Assert.Null(connection.TestRestEndpoint);
+            Assert.Null(connection.TestStorageEndpoint);
+        }
+
+        public static IEnumerable<object[]> InvalidTestEndpoints()
+        {
+            string[] badEndpoints =
+            {
+                "   ",
+                "attacker.example.com:8080",
+                "attacker.example.com",
+                "169.254.169.254:80",
+                "10.0.0.1:8080",
+                "0.0.0.0:8080",
+                "[::]:8080",
+                "[::ffff:127.0.0.1]:8080",
+                "[::ffff:7f00:1]:8080",
+                "[0:0:0:0:0:0:0:1]:8080",
+                "localhost.attacker.com:8080",
+                "localhost.:8080",
+                "127.0.0.1.nip.io:8080",
+                "http://127.0.0.1:8080",
+                "https://localhost:8080",
+                "user:pass@127.0.0.1:8080",
+                "127.0.0.1@attacker.com:8080",
+                "127.0.0.1:8080/path",
+                "127.0.0.1:8080?q=1",
+                "127.0.0.1:8080#frag",
+                "localhost\\@attacker.com",
+                "[::1%25eth0]:8080",
+                " 127.0.0.1:8080",
+                "127.0.0.1:8080\r\n",
+                "2130706433:8080",
+                "0x7f000001:8080",
+                "0177.0.0.1:8080",
+                "127.1:8080",
+                "::1",
+                "[127.0.0.1]:8080",
+                "[localhost]:8080",
+                "127.0.0.1:",
+                ":8080",
+                "127.0.0.1:0",
+                "127.0.0.1:080",
+                "127.0.0.1:65536",
+                "127.0.0.1:abc",
+                "[::1]extra",
+                "[::1]:8080:9090",
+            };
+
+            foreach (string endpoint in badEndpoints)
+            {
+                yield return new object[] { BigQueryParameters.TestRestEndpoint, endpoint };
+                yield return new object[] { BigQueryParameters.TestStorageEndpoint, endpoint };
+            }
+        }
+
+        [Theory]
+        [MemberData(nameof(InvalidTestEndpoints))]
+        public void Constructor_InvalidOrNonLoopbackTestEndpoint_ThrowsArgumentException(string parameterName, string endpoint)
+        {
+            var props = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "test-project",
+                [parameterName] = endpoint,
+            };
+
+            ArgumentException ex = Assert.Throws<ArgumentException>(() => new BigQueryConnection(props));
+            Assert.Contains(parameterName, ex.Message);
+        }
+
+        [Theory]
+        [InlineData(BigQueryParameters.TestRestEndpoint, BigQueryConstants.ServiceAccountAuthenticationType)]
+        [InlineData(BigQueryParameters.TestRestEndpoint, BigQueryConstants.UserAuthenticationType)]
+        [InlineData(BigQueryParameters.TestRestEndpoint, BigQueryConstants.EntraIdAuthenticationType)]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "")]
+        [InlineData(BigQueryParameters.TestRestEndpoint, null)]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, BigQueryConstants.ServiceAccountAuthenticationType)]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, BigQueryConstants.UserAuthenticationType)]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, BigQueryConstants.EntraIdAuthenticationType)]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, "")]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, null)]
+        public void Constructor_TestEndpointWithNonMockAuth_ThrowsArgumentException(string parameterName, string? authType)
+        {
+            var props = new Dictionary<string, string>
+            {
+                [BigQueryParameters.ProjectId] = "test-project",
+                [parameterName] = "127.0.0.1:8080",
+            };
+
+            if (authType != null)
+            {
+                props[BigQueryParameters.AuthenticationType] = authType;
+            }
+
+            ArgumentException ex = Assert.Throws<ArgumentException>(() => new BigQueryConnection(props));
+            Assert.Contains(parameterName, ex.Message);
+            Assert.Contains(BigQueryConstants.MockAuthenticationType, ex.Message);
+        }
+
+        [Theory]
+        [InlineData(BigQueryParameters.TestRestEndpoint)]
+        [InlineData(BigQueryParameters.TestStorageEndpoint)]
+        public void Open_WhenAuthTypeChangedFromMockWithTestEndpoint_ThrowsArgumentException(string parameterName)
+        {
+            var props = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "test-project",
+                [parameterName] = "127.0.0.1:8080",
+            };
+
+            using var connection = new BigQueryConnection(props);
+            GetPropertiesDictionary(connection)[BigQueryParameters.AuthenticationType] = BigQueryConstants.ServiceAccountAuthenticationType;
+
+            ArgumentException ex = Assert.Throws<ArgumentException>(() => connection.Open());
+            Assert.Contains(parameterName, ex.Message);
+            Assert.Contains(BigQueryConstants.MockAuthenticationType, ex.Message);
+            Assert.Null(connection.Client);
+        }
+
+        [Theory]
+        [InlineData(BigQueryParameters.TestRestEndpoint, "attacker.example.com:8080")]
+        [InlineData(BigQueryParameters.TestStorageEndpoint, "attacker.example.com:8081")]
+        public void DatabaseConnect_NonLoopbackTestEndpointOverride_ThrowsArgumentException(string parameterName, string endpoint)
+        {
+            var dbProperties = new Dictionary<string, string>
+            {
+                [BigQueryParameters.AuthenticationType] = BigQueryConstants.MockAuthenticationType,
+                [BigQueryParameters.ProjectId] = "test-project",
+            };
+
+            using var driver = new BigQueryDriver();
+            using AdbcDatabase database = driver.Open(dbProperties);
+
+            ArgumentException ex = Assert.Throws<ArgumentException>(() => database.Connect(new Dictionary<string, string>
+            {
+                [parameterName] = endpoint,
+            }));
+            Assert.Contains(parameterName, ex.Message);
         }
 
         #endregion

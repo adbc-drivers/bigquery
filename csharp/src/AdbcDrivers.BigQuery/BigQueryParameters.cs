@@ -93,13 +93,15 @@ namespace AdbcDrivers.BigQuery
 
         /// <summary>
         /// Overrides the BigQuery REST API endpoint for testing (e.g. "localhost:1234").
-        /// Connects over plain HTTP without TLS. Not for production use.
+        /// Connects over plain HTTP without TLS. Restricted to loopback hosts and mock authentication.
+        /// Not for production use.
         /// </summary>
         public const string TestRestEndpoint = "adbc.bigquery.test.rest_endpoint";
 
         /// <summary>
         /// Overrides the BigQuery Storage gRPC API endpoint for testing (e.g. "localhost:1235").
-        /// Connects over plain HTTP/2 without TLS. Not for production use.
+        /// Connects over plain HTTP/2 without TLS. Restricted to loopback hosts and mock authentication.
+        /// Not for production use.
         /// </summary>
         public const string TestStorageEndpoint = "adbc.bigquery.test.storage_endpoint";
 
@@ -183,6 +185,11 @@ namespace AdbcDrivers.BigQuery
 
         // default value per https://pkg.go.dev/cloud.google.com/go/bigquery#section-readme
         public const string DetectProjectId = "*detect-project-id*";
+
+        // Tracing constants
+        public const string TraceQueryTextEnvironmentVariable = "ADBC_BIGQUERY_TRACE_QUERY_TEXT";
+        public const long MaxAllowedTraceFileSizeKb = 10240;
+        public const int MaxAllowedTraceFiles = 999;
 
         // BigQuery's server-side default for GetQueryResultsOptions.Timeout when not set (null) is 5 minutes.
         // See: https://cloud.google.com/bigquery/docs/reference/rest/v2/jobs/getQueryResults
