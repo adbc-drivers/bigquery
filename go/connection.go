@@ -1094,8 +1094,10 @@ func (c *connectionImpl) newClient(ctx context.Context) error {
 	storageAuthOptions = append(storageAuthOptions, option.WithUserAgent(driverUserAgent))
 	if c.storageEndpoint != "" {
 		storageAuthOptions = append(storageAuthOptions, option.WithEndpoint(c.storageEndpoint))
-		// assume insecure since the purpose of this is to use the emulator, which does not use TLS
-		storageAuthOptions = append(storageAuthOptions, option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())))
+		if c.authType == OptionValueAuthTypeAnonymous {
+			// Local emulators typically serve without TLS.
+			storageAuthOptions = append(storageAuthOptions, option.WithGRPCDialOption(grpc.WithTransportCredentials(insecure.NewCredentials())))
+		}
 	}
 	err = client.EnableStorageReadClient(ctx, storageAuthOptions...)
 	if err != nil {
