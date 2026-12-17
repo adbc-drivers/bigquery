@@ -29,7 +29,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -983,6 +985,12 @@ func TestNewClientCredentialFileErrorsAndDebugLogs(t *testing.T) {
 	invalidJSONFile := filepath.Join(t.TempDir(), "invalid-json.json")
 	require.NoError(t, os.WriteFile(invalidJSONFile, []byte(`not-json`), 0o600))
 
+	oversizedFile := filepath.Join(t.TempDir(), "large-cred.json")
+	require.NoError(t, os.WriteFile(oversizedFile, bytes.Repeat([]byte("a"), maxCredentialSize+1), 0o600))
+
+	credDir := filepath.Join(t.TempDir(), "dir-cred")
+	require.NoError(t, os.Mkdir(credDir, 0o700))
+
 	cases := []struct {
 		name            string
 		authType        string
@@ -1095,6 +1103,22 @@ func TestNewClientCredentialFileErrorsAndDebugLogs(t *testing.T) {
 			credentials: invalidJSONFile,
 			wantErrSubs: []string{"failed to detect credential type from file", "invalid-json.json"},
 		},
+		{
+			name:            "oversized file with explicit credential type",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     oversizedFile,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"exceeds maximum size"},
+			forbidden:       "large-cred.json",
+		},
+		{
+			name:            "directory file path",
+			authType:        OptionValueAuthTypeJSONCredentialFile,
+			credentials:     credDir,
+			credentialsType: option.ServiceAccount,
+			wantErrSubs:     []string{"must be a regular file"},
+			forbidden:       "dir-cred",
+		},
 	}
 
 	for _, tc := range cases {
@@ -1160,5 +1184,60 @@ func TestNewClientCredentialFileErrorsAndDebugLogs(t *testing.T) {
 		require.Contains(t, logs, "Using JSON credential file")
 		require.Contains(t, logs, "valid-sa.json")
 		require.Contains(t, logs, "credentialType=service_account")
+	})
+}
+
+func TestReadCredentialFile(t *testing.T) {
+	t.Run("symlink to regular file", func(t *testing.T) {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "target.json")
+		link := filepath.Join(dir, "link.json")
+		want := []byte(`{"type":"service_account"}`)
+		require.NoError(t, os.WriteFile(target, want, 0o600))
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("os.Symlink unavailable: %v", err)
+		}
+
+		got, err := readCredentialFile(link)
+		require.NoError(t, err)
+		require.Equal(t, want, got)
+	})
+
+	t.Run("max size is inclusive", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "exact.json")
+		require.NoError(t, os.WriteFile(path, bytes.Repeat([]byte("a"), maxCredentialSize), 0o600))
+
+		got, err := readCredentialFile(path)
+		require.NoError(t, err)
+		require.Len(t, got, maxCredentialSize)
+	})
+
+	t.Run("device", func(t *testing.T) {
+		_, err := readCredentialFile(os.DevNull)
+		require.EqualError(t, err, "credential file must be a regular file")
+	})
+
+	t.Run("named pipe does not block", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("requires POSIX mkfifo")
+		}
+		mkfifo, err := exec.LookPath("mkfifo")
+		if err != nil {
+			t.Skip("requires POSIX mkfifo")
+		}
+		fifo := filepath.Join(t.TempDir(), "cred-pipe.json")
+		require.NoError(t, exec.Command(mkfifo, fifo).Run())
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := readCredentialFile(fifo)
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			require.EqualError(t, err, "credential file must be a regular file")
+		case <-time.After(2 * time.Second):
+			t.Fatal("readCredentialFile blocked on a named pipe")
+		}
 	})
 }
