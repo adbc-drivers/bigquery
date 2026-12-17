@@ -16,6 +16,9 @@ driver = "bigquery"
 private = false
 gcloud = true
 
+[lang.go]
+github-stack-behavior = "top"
+
 [lang.go.test]
 environment = "BigQuery CI"
 gcloud = true
