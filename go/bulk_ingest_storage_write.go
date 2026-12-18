@@ -213,16 +213,38 @@ func (impl *storageWriteBulkIngestImpl) TransformBatch(ctx context.Context, batc
 	return array.NewRecordBatch(impl.schema, cols, batch.NumRows()), nil
 }
 
-func (impl *storageWriteBulkIngestImpl) Finalize(ctx context.Context, success bool) error {
-	// N.B. always called
+func validateCommitResponse(resp *storagepb.BatchCommitWriteStreamsResponse) error {
+	// A successful RPC can still report an atomic commit failure.
+	if streamErrors := resp.GetStreamErrors(); len(streamErrors) > 0 {
+		details := make([]string, 0, len(streamErrors))
+		for _, streamErr := range streamErrors {
+			details = append(details, fmt.Sprintf("%s (%s): %s", streamErr.GetCode(), streamErr.GetEntity(), streamErr.GetErrorMessage()))
+		}
+		return errToAdbcErr(adbc.StatusIO, errors.New(strings.Join(details, "; ")), "commit write streams")
+	}
+	if resp.GetCommitTime() == nil {
+		return errToAdbcErr(adbc.StatusIO, errors.New("missing commit timestamp"), "commit write streams")
+	}
+	return nil
+}
+
+func (impl *storageWriteBulkIngestImpl) Finalize(ctx context.Context, success bool) (err error) {
+	if impl.writeClient != nil {
+		defer func() {
+			if closeErr := impl.writeClient.Close(); closeErr != nil {
+				err = errors.Join(err, errToAdbcErr(adbc.StatusIO, closeErr, "close storage write client"))
+			}
+		}()
+	}
+
 	if impl.appendStream != nil {
-		// commit the pending stream
 		if err := impl.appendStream.CloseSend(); err != nil {
 			impl.logger.Warn("error closing send stream", "err", err)
 		}
 	}
 
-	if success {
+	// An empty input stream may finish without ever calling Copy.
+	if success && impl.streamName != "" {
 		_, err := impl.writeClient.FinalizeWriteStream(ctx, &storagepb.FinalizeWriteStreamRequest{
 			Name: impl.streamName,
 		})
@@ -237,17 +259,17 @@ func (impl *storageWriteBulkIngestImpl) Finalize(ctx context.Context, success bo
 			WriteStreams: []string{impl.streamName},
 		}
 
-		_, err = impl.writeClient.BatchCommitWriteStreams(ctx, commitReq)
+		resp, err := impl.writeClient.BatchCommitWriteStreams(ctx, commitReq)
 		if err != nil {
 			return errToAdbcErr(adbc.StatusIO, err, "commit write streams")
+		}
+		if err := validateCommitResponse(resp); err != nil {
+			return err
 		}
 
 		impl.logger.Debug("committed write stream", "stream", impl.streamName)
 	}
 
-	if impl.writeClient != nil {
-		return impl.writeClient.Close()
-	}
 	// N.B. there's no way to explicitly dispose of a write stream; it
 	// simply expires after three days
 	return nil
