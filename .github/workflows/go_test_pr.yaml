@@ -89,7 +89,7 @@ jobs:
           echo "**Remote:** ${REPOSITORY}@${REF}" >> $GITHUB_STEP_SUMMARY
 
   test:
-    uses: adbc-drivers/bigquery/.github/workflows/go_test.yaml@main # zizmor: ignore[unpinned-uses]
+    uses: $/.github/workflows/go_test.yaml
     needs:
       - setup
     with:
