@@ -1547,6 +1547,31 @@ func (suite *BigQueryTests) TestSqlIngestStructType() {
 	suite.Require().NoError(rdr.Err())
 }
 
+// Regression test for reported error: a column name matching a pseudocolumn (in some situations?) causes an infinite Internal error in BigQuery; the SDK normally retries this infinitely, and we have patched it to limit retries instead
+func (suite *BigQueryTests) TestQueryDateTableSuffixPseudocolumn() {
+	const query = "SELECT PARSE_DATE('%Y%m%d', '20260101') AS _TABLE_SUFFIX"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	suite.Require().NoError(suite.stmt.SetSqlQuery(ctx, query))
+
+	rdr, n, err := suite.stmt.ExecuteQuery(ctx)
+	suite.Require().NoError(err)
+	defer rdr.Release()
+
+	suite.Require().EqualValues(1, n)
+	suite.Require().Len(rdr.Schema().Fields(), 1)
+	field := rdr.Schema().Field(0)
+	suite.Equal("_TABLE_SUFFIX", field.Name)
+	suite.Equal(arrow.DATE32, field.Type.ID())
+
+	suite.False(rdr.Next())
+	err = rdr.Err()
+	suite.Require().Error(err)
+	suite.Require().ErrorContains(err, "rpc error: code = Internal")
+}
+
 func (suite *BigQueryTests) TestJobCreationOptionalQuery() {
 	suite.Require().NoError(suite.stmt.SetSqlQuery(suite.ctx, "SELECT 42 AS THEANSWER"))
 	suite.Require().NoError(suite.stmt.SetOption(suite.ctx, "bigquery.query.job_creation_mode", "optional"))
