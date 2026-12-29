@@ -17,7 +17,7 @@ module github.com/adbc-drivers/bigquery/go
 go 1.27.5
 
 require (
-	cloud.google.com/go/auth v0.24.7
+	cloud.google.com/go/auth v0.24.8
 	cloud.google.com/go/bigquery v1.86.4
 	github.com/adbc-drivers/driverbase-go/driverbase v0.0.0-20261218035111-662f74313635
 	github.com/adbc-drivers/driverbase-go/testutil v0.0.0-20260803160758-8f4d5c91c894
