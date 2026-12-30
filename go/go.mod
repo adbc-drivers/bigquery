@@ -82,5 +82,5 @@ require (
 	google.golang.org/genproto/googleapis/api v0.0.0-20261208174415-ec42e8b014cb // indirect
 )
 
-// branch: bigquery/v1.81.0-patch
-replace cloud.google.com/go/bigquery => github.com/lidavidm/google-cloud-go/bigquery v0.0.0-20261215013250-faf534e0d32a
+// branch: limit-retries
+replace cloud.google.com/go/bigquery => github.com/lidavidm/google-cloud-go/bigquery v0.0.0-20261224040029-9a74e287784c
