@@ -1,0 +1,151 @@
+// Copyright (c) 2026 ADBC Drivers Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//         http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+// part: metadata
+[tags]
+sql-type-name = "STRUCT"
+field-type-name = [
+    "STRUCT<`start` DATE, `end` DATE>",
+    "RANGE<DATE>",
+    "ARRAY<RANGE<DATE>>",
+    "ARRAY<STRUCT<`start` DATE, `end` DATE>>",
+]
+
+// part: query
+SELECT s, r, [r] AS ranges, [s] AS structs
+FROM (
+    SELECT
+        STRUCT(DATE '1970-01-01' AS start, DATE '1970-01-02' AS `end`) AS s,
+        RANGE<DATE> '[1970-01-01, 1970-01-02)' AS r
+)
+
+// part: expected_schema
+{
+  "format": "+s",
+  "children": [
+    {
+      "name": "s",
+      "format": "+s",
+      "flags": [
+        "nullable"
+      ],
+      "children": [
+        {
+          "name": "start",
+          "format": "tdD",
+          "flags": [
+            "nullable"
+          ]
+        },
+        {
+          "name": "end",
+          "format": "tdD",
+          "flags": [
+            "nullable"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "r",
+      "format": "+s",
+      "flags": [
+        "nullable"
+      ],
+      "children": [
+        {
+          "name": "start",
+          "format": "tdD",
+          "flags": [
+            "nullable"
+          ]
+        },
+        {
+          "name": "end",
+          "format": "tdD",
+          "flags": [
+            "nullable"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "ranges",
+      "format": "+l",
+      "flags": [
+        "nullable"
+      ],
+      "children": [
+        {
+          "name": "item",
+          "format": "+s",
+          "flags": [
+            "nullable"
+          ],
+          "children": [
+            {
+              "name": "start",
+              "format": "tdD",
+              "flags": [
+                "nullable"
+              ]
+            },
+            {
+              "name": "end",
+              "format": "tdD",
+              "flags": [
+                "nullable"
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "name": "structs",
+      "format": "+l",
+      "flags": [
+        "nullable"
+      ],
+      "children": [
+        {
+          "name": "item",
+          "format": "+s",
+          "flags": [
+            "nullable"
+          ],
+          "children": [
+            {
+              "name": "start",
+              "format": "tdD",
+              "flags": [
+                "nullable"
+              ]
+            },
+            {
+              "name": "end",
+              "format": "tdD",
+              "flags": [
+                "nullable"
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}
+
+// part: expected
+{"s": {"start": 0, "end": 1}, "r": {"start": 0, "end": 1}, "ranges": [{"start": 0, "end": 1}], "structs": [{"start": 0, "end": 1}]}
