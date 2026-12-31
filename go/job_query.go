@@ -657,15 +657,20 @@ func guessBigQueryTypeFromArrowType(dt arrow.DataType, md map[string]string) str
 	case *arrow.ListType:
 		field := ty.ElemField()
 		fieldMd := field.Metadata.ToMap()
+		// BigQuery marks ARRAY<RANGE<T>> on the list rather than its element.
+		if md["google:sqlType"] == "range" {
+			fieldMd["google:sqlType"] = "range"
+		}
 		return fmt.Sprintf("ARRAY<%s>", guessBigQueryTypeFromArrowType(field.Type, fieldMd))
 	case *arrow.StringType:
 		return "STRING"
 	case *arrow.StructType:
-		// XXX: this can't differentiate between a STRUCT with these names and an actual RANGE
 		var b strings.Builder
 		fields := ty.Fields()
 
-		if len(fields) == 2 && fields[0].Name == "start" && fields[1].Name == "end" && arrow.TypeEqual(fields[0].Type, fields[1].Type) {
+		if md["google:sqlType"] == "range" && len(fields) == 2 &&
+			fields[0].Name == "start" && fields[1].Name == "end" &&
+			arrow.TypeEqual(fields[0].Type, fields[1].Type) {
 			b.WriteString("RANGE<")
 			b.WriteString(guessBigQueryTypeFromArrowType(fields[0].Type, fields[0].Metadata.ToMap()))
 			b.WriteString(">")
